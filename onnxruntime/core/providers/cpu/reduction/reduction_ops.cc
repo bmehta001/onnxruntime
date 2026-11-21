@@ -6,7 +6,15 @@
 #include "core/common/inlined_containers.h"
 #include "core/common/narrow.h"
 #include "core/common/span_utils.h"
+#include "core/mlas/inc/mlas.h"
 #include "core/providers/common.h"
+
+#if (defined(_M_AMD64) && !defined(_M_ARM64EC)) || defined(__x86_64__)
+#include <emmintrin.h>
+#define REDUCTION_OPS_USE_SSE2 1
+#else
+#define REDUCTION_OPS_USE_SSE2 0
+#endif
 // TODO: fix the warnings
 #if defined(_MSC_VER) && !defined(__clang__)
 #pragma warning(disable : 26451)
@@ -381,6 +389,405 @@ void ReduceAggregatorBase::FastReduceKRK(const Tensor&, const gsl::span<const in
 void ReduceAggregatorBase::FastReduceRKR(const Tensor&, const gsl::span<const int64_t>&, Tensor&, concurrency::ThreadPool*) {
   ValidateMustBeOverloaded();
 }
+
+namespace {
+
+// Number of elements passed to one exp call. The scratch buffers live on the stack.
+constexpr int64_t kLogSumExpChunk = 1024;
+
+template <typename T>
+void ExpInPlace(T* buf, int64_t n) {
+  if constexpr (std::is_same_v<T, float>) {
+    MlasComputeExp(buf, buf, onnxruntime::narrow<size_t>(n));
+  } else {
+    EigenVectorArrayMap<T> a(buf, onnxruntime::narrow<size_t>(n));
+    a = a.exp();
+  }
+}
+
+// Combines the maximum m and sum(exp(x - m)) into log(sum(exp(x))). A NaN or infinite maximum is the result:
+// any NaN gives NaN, otherwise any +inf gives +inf, and all -inf gives -inf.
+template <typename T>
+inline T FinishLogSumExp(T m, T sum) {
+  return std::isfinite(m) ? static_cast<T>(std::log(sum)) + m : m;
+}
+
+template <typename T>
+inline T MaxPropagateNaN(const T* p, int64_t n) {
+  return ConstEigenVectorArrayMap<T>(p, onnxruntime::narrow<size_t>(n)).template maxCoeff<Eigen::PropagateNaN>();
+}
+
+}  // namespace
+
+// Rows are processed in groups whose layout in the scratch buffer depends only on the shape, so the result does
+// not depend on the number of threads.
+template <typename T>
+void LogSumExpFastReduceKR(const T* data, T* out, int64_t n_rows, int64_t N, concurrency::ThreadPool* tp) {
+  if (n_rows == 0 || N == 0) {
+    return;
+  }
+  const int64_t rows_per_group = std::max<int64_t>(1, kLogSumExpChunk / N);
+  const int64_t n_groups = (n_rows + rows_per_group - 1) / rows_per_group;
+  const TensorOpCost cost{static_cast<double>(rows_per_group * N * sizeof(T)),
+                          static_cast<double>(rows_per_group * sizeof(T)),
+                          static_cast<double>(rows_per_group * N * 16)};
+  concurrency::ThreadPool::TryParallelFor(
+      tp, onnxruntime::narrow<std::ptrdiff_t>(n_groups), cost, [=](std::ptrdiff_t first, std::ptrdiff_t last) {
+        alignas(64) T buf[kLogSumExpChunk];
+        alignas(64) T maxes[kLogSumExpChunk];
+        for (std::ptrdiff_t g = first; g < last; ++g) {
+          const int64_t r0 = g * rows_per_group;
+          const int64_t nr = std::min(rows_per_group, n_rows - r0);
+          if (N > kLogSumExpChunk) {
+            const T* x = data + r0 * N;
+            const T m = MaxPropagateNaN(x, N);
+            T sum = 0;
+            if (std::isfinite(m)) {
+              for (int64_t c0 = 0; c0 < N; c0 += kLogSumExpChunk) {
+                const int64_t w = std::min(kLogSumExpChunk, N - c0);
+                EigenVectorArrayMap<T>(buf, w) = ConstEigenVectorArrayMap<T>(x + c0, w) - m;
+                ExpInPlace(buf, w);
+                sum += ConstEigenVectorArrayMap<T>(buf, w).sum();
+              }
+            }
+            out[r0] = FinishLogSumExp(m, sum);
+            continue;
+          }
+          for (int64_t i = 0; i < nr; ++i) {
+            const T* x = data + (r0 + i) * N;
+            maxes[i] = MaxPropagateNaN(x, N);
+            const T shift = std::isfinite(maxes[i]) ? maxes[i] : static_cast<T>(0);
+            EigenVectorArrayMap<T>(buf + i * N, N) = ConstEigenVectorArrayMap<T>(x, N) - shift;
+          }
+          ExpInPlace(buf, nr * N);
+          for (int64_t i = 0; i < nr; ++i) {
+            out[r0 + i] = FinishLogSumExp(maxes[i], ConstEigenVectorArrayMap<T>(buf + i * N, N).sum());
+          }
+        }
+      });
+}
+
+// Reduces the middle axis of a [n_batch, n_rows, N] tensor into [n_batch, N]. Like ReduceSum's RK path, the work is
+// split into (batch, row block, column tile) tasks whose partition depends only on the shape. The first pass computes
+// partial column maxima, the second pass partial sums of exp(x - max), and the last pass merges them in a fixed order.
+template <typename T>
+void LogSumExpFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N,
+                           concurrency::ThreadPool* tp) {
+  constexpr int64_t kMinElementsPerTask = 32768;
+  constexpr int64_t kElementsPerTask = 65536;
+  if (n_batch == 0 || n_rows == 0 || N == 0) {
+    return;
+  }
+  if (n_batch * n_rows * N <= kMinElementsPerTask) {
+    tp = nullptr;
+  }
+  const int64_t n_col_tiles = (N + kLogSumExpChunk - 1) / kLogSumExpChunk;
+  const int64_t col_tile = (N + n_col_tiles - 1) / n_col_tiles;
+  const int64_t rows_per_block = std::min(n_rows, std::max<int64_t>(1, kElementsPerTask / col_tile));
+  const int64_t n_row_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
+  const int64_t tasks_per_batch = n_row_blocks * n_col_tiles;
+  const auto n_tasks = onnxruntime::narrow<std::ptrdiff_t>(n_batch * tasks_per_batch);
+
+  // partials[batch][row_block][N] holds the partial maxima and then the partial sums.
+  std::vector<T> partials(SafeInt<size_t>(n_batch) * n_row_blocks * onnxruntime::narrow<size_t>(N));
+  std::vector<T> col_max(SafeInt<size_t>(n_batch) * onnxruntime::narrow<size_t>(N));
+  // Per-column shift for exp; equal to the maximum where it is finite.
+  std::vector<T> shift(col_max.size());
+  T* partials_data = partials.data();
+  T* col_max_data = col_max.data();
+  T* shift_data = shift.data();
+
+  struct Task {
+    int64_t batch, row_block, c0, width, r_begin, r_end;
+  };
+  auto get_task = [=](std::ptrdiff_t task) {
+    Task t;
+    t.batch = task / tasks_per_batch;
+    t.row_block = (task % tasks_per_batch) / n_col_tiles;
+    t.c0 = (task % n_col_tiles) * col_tile;
+    t.width = std::min(col_tile, N - t.c0);
+    t.r_begin = t.row_block * rows_per_block;
+    t.r_end = std::min(n_rows, t.r_begin + rows_per_block);
+    return t;
+  };
+
+  concurrency::ThreadPool::TrySimpleParallelFor(tp, n_tasks, [=](std::ptrdiff_t task) {
+    const Task t = get_task(task);
+    EigenVectorArrayMap<T> acc(partials_data + (t.batch * n_row_blocks + t.row_block) * N + t.c0, t.width);
+    const T* p = data + (t.batch * n_rows + t.r_begin) * N + t.c0;
+    acc = ConstEigenVectorArrayMap<T>(p, t.width);
+    for (int64_t r = t.r_begin + 1; r < t.r_end; ++r) {
+      p += N;
+      acc = acc.template max<Eigen::PropagateNaN>(ConstEigenVectorArrayMap<T>(p, t.width));
+    }
+  });
+
+  concurrency::ThreadPool::TrySimpleParallelFor(
+      tp, onnxruntime::narrow<std::ptrdiff_t>(n_batch * n_col_tiles), [=](std::ptrdiff_t task) {
+        const int64_t batch = task / n_col_tiles;
+        const int64_t c0 = (task % n_col_tiles) * col_tile;
+        const int64_t width = std::min(col_tile, N - c0);
+        EigenVectorArrayMap<T> m(col_max_data + batch * N + c0, width);
+        const T* partial = partials_data + batch * n_row_blocks * N + c0;
+        m = ConstEigenVectorArrayMap<T>(partial, width);
+        for (int64_t b = 1; b < n_row_blocks; ++b) {
+          partial += N;
+          m = m.template max<Eigen::PropagateNaN>(ConstEigenVectorArrayMap<T>(partial, width));
+        }
+        // Non-finite maxima are the final result, so any finite shift works for those columns.
+        EigenVectorArrayMap<T>(shift_data + batch * N + c0, width) = m.isFinite().select(m, static_cast<T>(0));
+      });
+
+  concurrency::ThreadPool::TrySimpleParallelFor(tp, n_tasks, [=](std::ptrdiff_t task) {
+    const Task t = get_task(task);
+    alignas(64) T buf[kLogSumExpChunk];
+    EigenVectorArrayMap<T> acc(partials_data + (t.batch * n_row_blocks + t.row_block) * N + t.c0, t.width);
+    ConstEigenVectorArrayMap<T> m(shift_data + t.batch * N + t.c0, t.width);
+    acc.setZero();
+    const int64_t rows_per_chunk = kLogSumExpChunk / t.width;
+    const T* p = data + (t.batch * n_rows + t.r_begin) * N + t.c0;
+    for (int64_t r = t.r_begin; r < t.r_end; r += rows_per_chunk) {
+      const int64_t nr = std::min(rows_per_chunk, t.r_end - r);
+      for (int64_t i = 0; i < nr; ++i, p += N) {
+        EigenVectorArrayMap<T>(buf + i * t.width, t.width) = ConstEigenVectorArrayMap<T>(p, t.width) - m;
+      }
+      ExpInPlace(buf, nr * t.width);
+      for (int64_t i = 0; i < nr; ++i) {
+        acc += ConstEigenVectorArrayMap<T>(buf + i * t.width, t.width);
+      }
+    }
+  });
+
+  concurrency::ThreadPool::TrySimpleParallelFor(
+      tp, onnxruntime::narrow<std::ptrdiff_t>(n_batch * n_col_tiles), [=](std::ptrdiff_t task) {
+        const int64_t batch = task / n_col_tiles;
+        const int64_t c0 = (task % n_col_tiles) * col_tile;
+        const int64_t width = std::min(col_tile, N - c0);
+        const T* m = col_max_data + batch * N + c0;
+        const T* partial = partials_data + batch * n_row_blocks * N + c0;
+        T* o = out + batch * N + c0;
+        for (int64_t c = 0; c < width; ++c) {
+          T sum = partial[c];
+          for (int64_t b = 1; b < n_row_blocks; ++b) {
+            sum += partial[b * N + c];
+          }
+          o[c] = FinishLogSumExp(m[c], sum);
+        }
+      });
+}
+
+template void LogSumExpFastReduceKR<float>(const float*, float*, int64_t, int64_t, concurrency::ThreadPool*);
+template void LogSumExpFastReduceKR<double>(const double*, double*, int64_t, int64_t, concurrency::ThreadPool*);
+template void LogSumExpFastReduceRK<float>(const float*, float*, int64_t, int64_t, int64_t,
+                                           concurrency::ThreadPool*);
+template void LogSumExpFastReduceRK<double>(const double*, double*, int64_t, int64_t, int64_t,
+                                            concurrency::ThreadPool*);
+
+namespace {
+
+// acc = IsMax ? ((acc < p) ? p : acc) : ((acc > p) ? p : acc), element-wise. This is the update used by the generic
+// ReduceMax/ReduceMin loops: a NaN accumulator is kept, a NaN input is ignored, and ties keep the accumulator, so
+// the first of +0/-0 wins.
+template <typename T, bool IsMax>
+inline void MaxMinFold(T* acc, const T* p, int64_t w) {
+  int64_t j = 0;
+#if REDUCTION_OPS_USE_SSE2
+  // _mm_max_ps(b, a) returns (b > a) ? b : a, which is exactly the update above.
+  if constexpr (std::is_same_v<T, float>) {
+    for (; j + 4 <= w; j += 4) {
+      const __m128 a = _mm_loadu_ps(acc + j);
+      const __m128 b = _mm_loadu_ps(p + j);
+      _mm_storeu_ps(acc + j, IsMax ? _mm_max_ps(b, a) : _mm_min_ps(b, a));
+    }
+  } else if constexpr (std::is_same_v<T, double>) {
+    for (; j + 2 <= w; j += 2) {
+      const __m128d a = _mm_loadu_pd(acc + j);
+      const __m128d b = _mm_loadu_pd(p + j);
+      _mm_storeu_pd(acc + j, IsMax ? _mm_max_pd(b, a) : _mm_min_pd(b, a));
+    }
+  }
+#endif
+  for (; j < w; ++j) {
+    if constexpr (IsMax) {
+      acc[j] = acc[j] < p[j] ? p[j] : acc[j];
+    } else {
+      acc[j] = acc[j] > p[j] ? p[j] : acc[j];
+    }
+  }
+}
+
+// Folding a row block that does not start at row 0 from -inf (+inf for min) and then folding the block results in
+// order gives the same result as one left fold over all rows: NaN only sticks when it is in row 0, and the first of
+// several equal values (e.g. +0/-0) is kept.
+template <typename T, bool IsMax>
+struct MaxMinRowOp {
+  static void Init(T* acc, const T* p, int64_t w, bool first_block) {
+    if (first_block) {
+      std::copy_n(p, w, acc);
+    } else {
+      std::fill_n(acc, w, IsMax ? -std::numeric_limits<T>::infinity() : std::numeric_limits<T>::infinity());
+      MaxMinFold<T, IsMax>(acc, p, w);
+    }
+  }
+  static void Accumulate(T* acc, const T* p, int64_t w) { MaxMinFold<T, IsMax>(acc, p, w); }
+  static void Merge(T* acc, const T* partial, int64_t w) { MaxMinFold<T, IsMax>(acc, partial, w); }
+  static void Finalize(T*, int64_t) {}
+};
+
+enum class RowSumKind { kAbs,
+                        kSquare };
+
+template <typename T, RowSumKind Kind>
+inline T RowSumTransform(T v) {
+  if constexpr (Kind == RowSumKind::kAbs) {
+    return std::abs(v);
+  } else {
+    return v * v;
+  }
+}
+
+template <typename T, RowSumKind Kind, bool Sqrt>
+struct RowSumOp {
+  static void Init(T* acc, const T* p, int64_t w, bool) {
+    for (int64_t j = 0; j < w; ++j) {
+      acc[j] = RowSumTransform<T, Kind>(p[j]);
+    }
+  }
+  static void Accumulate(T* acc, const T* p, int64_t w) {
+    for (int64_t j = 0; j < w; ++j) {
+      acc[j] += RowSumTransform<T, Kind>(p[j]);
+    }
+  }
+  static void Merge(T* acc, const T* partial, int64_t w) {
+    for (int64_t j = 0; j < w; ++j) {
+      acc[j] += partial[j];
+    }
+  }
+  static void Finalize(T* acc, int64_t w) {
+    if constexpr (Sqrt) {
+      for (int64_t j = 0; j < w; ++j) {
+        acc[j] = std::sqrt(acc[j]);
+      }
+    }
+  }
+};
+
+// Reduces the middle axis of a [n_batch, n_rows, N] tensor into [n_batch, N] with an element-wise row operation.
+// The work is split into (batch, row block, column tile) tasks whose partition depends only on the shape, and the
+// row block results are merged in a fixed order, so the result does not depend on the number of threads.
+template <typename T, typename Op>
+void TiledRowReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N,
+                      concurrency::ThreadPool* tp) {
+  constexpr int64_t kMaxColTile = 1024;
+  constexpr int64_t kMinElementsPerTask = 32768;
+  // About kTargetTasks tasks for mid-sized inputs, with the task size clamped to [kMinTaskElements, kMaxTaskElements].
+  constexpr int64_t kTargetTasks = 16;
+  constexpr int64_t kMinTaskElements = 65536;
+  constexpr int64_t kMaxTaskElements = 262144;
+  if (n_batch == 0 || n_rows == 0 || N == 0) {
+    return;
+  }
+  if (n_batch * n_rows * N <= kMinElementsPerTask) {
+    tp = nullptr;
+  }
+  const int64_t n_col_tiles = (N + kMaxColTile - 1) / kMaxColTile;
+  const int64_t col_tile = (N + n_col_tiles - 1) / n_col_tiles;
+  const int64_t elements_per_task =
+      std::clamp(n_batch * n_rows * N / kTargetTasks, kMinTaskElements, kMaxTaskElements);
+  const int64_t rows_per_block = std::min(n_rows, std::max<int64_t>(1, elements_per_task / col_tile));
+  const int64_t n_row_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
+  const int64_t tasks_per_batch = n_row_blocks * n_col_tiles;
+  const auto n_tasks = onnxruntime::narrow<std::ptrdiff_t>(n_batch * tasks_per_batch);
+
+  // With a single row block, tasks write the output directly.
+  std::vector<T> partials;
+  if (n_row_blocks > 1) {
+    partials.resize(SafeInt<size_t>(n_batch) * n_row_blocks * onnxruntime::narrow<size_t>(N));
+  }
+  T* partials_data = partials.data();
+
+  concurrency::ThreadPool::TrySimpleParallelFor(tp, n_tasks, [=](std::ptrdiff_t task) {
+    const int64_t batch = task / tasks_per_batch;
+    const int64_t row_block = (task % tasks_per_batch) / n_col_tiles;
+    const int64_t c0 = (task % n_col_tiles) * col_tile;
+    const int64_t width = std::min(col_tile, N - c0);
+    const int64_t r_begin = row_block * rows_per_block;
+    const int64_t r_end = std::min(n_rows, r_begin + rows_per_block);
+    T* acc = n_row_blocks > 1 ? partials_data + (batch * n_row_blocks + row_block) * N + c0 : out + batch * N + c0;
+    const T* p = data + (batch * n_rows + r_begin) * N + c0;
+    Op::Init(acc, p, width, row_block == 0);
+    for (int64_t r = r_begin + 1; r < r_end; ++r) {
+      p += N;
+      Op::Accumulate(acc, p, width);
+    }
+    if (n_row_blocks == 1) {
+      Op::Finalize(acc, width);
+    }
+  });
+
+  if (n_row_blocks == 1) {
+    return;
+  }
+
+  concurrency::ThreadPool::TrySimpleParallelFor(
+      tp, onnxruntime::narrow<std::ptrdiff_t>(n_batch * n_col_tiles), [=](std::ptrdiff_t task) {
+        const int64_t batch = task / n_col_tiles;
+        const int64_t c0 = (task % n_col_tiles) * col_tile;
+        const int64_t width = std::min(col_tile, N - c0);
+        T* o = out + batch * N + c0;
+        const T* partial = partials_data + batch * n_row_blocks * N + c0;
+        std::copy_n(partial, width, o);
+        for (int64_t b = 1; b < n_row_blocks; ++b) {
+          partial += N;
+          Op::Merge(o, partial, width);
+        }
+        Op::Finalize(o, width);
+      });
+}
+
+}  // namespace
+
+template <typename T>
+void MaxFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N,
+                     concurrency::ThreadPool* tp) {
+  TiledRowReduceRK<T, MaxMinRowOp<T, true>>(data, out, n_batch, n_rows, N, tp);
+}
+
+template <typename T>
+void MinFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N,
+                     concurrency::ThreadPool* tp) {
+  TiledRowReduceRK<T, MaxMinRowOp<T, false>>(data, out, n_batch, n_rows, N, tp);
+}
+
+template <typename T>
+void SumAbsFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N,
+                        concurrency::ThreadPool* tp) {
+  TiledRowReduceRK<T, RowSumOp<T, RowSumKind::kAbs, false>>(data, out, n_batch, n_rows, N, tp);
+}
+
+template <typename T>
+void SumSquareFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N,
+                           concurrency::ThreadPool* tp) {
+  TiledRowReduceRK<T, RowSumOp<T, RowSumKind::kSquare, false>>(data, out, n_batch, n_rows, N, tp);
+}
+
+template <typename T>
+void L2NormFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N,
+                        concurrency::ThreadPool* tp) {
+  TiledRowReduceRK<T, RowSumOp<T, RowSumKind::kSquare, true>>(data, out, n_batch, n_rows, N, tp);
+}
+
+#define INSTANTIATE_ROW_REDUCE_RK(fn)                                                                 \
+  template void fn<float>(const float*, float*, int64_t, int64_t, int64_t, concurrency::ThreadPool*); \
+  template void fn<double>(const double*, double*, int64_t, int64_t, int64_t, concurrency::ThreadPool*);
+
+INSTANTIATE_ROW_REDUCE_RK(MaxFastReduceRK)
+INSTANTIATE_ROW_REDUCE_RK(MinFastReduceRK)
+INSTANTIATE_ROW_REDUCE_RK(SumAbsFastReduceRK)
+INSTANTIATE_ROW_REDUCE_RK(SumSquareFastReduceRK)
+INSTANTIATE_ROW_REDUCE_RK(L2NormFastReduceRK)
+
+#undef INSTANTIATE_ROW_REDUCE_RK
 
 void NoTransposePrepareForReduce(const TensorShape& new_input_shape,
                                  gsl::span<const int64_t> reduced_axes,
@@ -780,6 +1187,7 @@ bool CommonFastReduceSwitch(OpKernelContext* ctx,
                             TensorShapeVector& output_shape,
                             TensorShapeVector& fast_axes,
                             FastReduceKind which_fast_reduce,
+                            bool rk_krk_scale_to_any_shape,
                             fast_reduce_fct* case_kr,
                             fast_reduce_fct* case_rk,
                             fast_reduce_fct* case_krk,
@@ -806,9 +1214,10 @@ bool CommonFastReduceSwitch(OpKernelContext* ctx,
         }
         case FastReduceKind::kRK: {
           ValidateFastReduceRK(fast_shape, *output);
-          if ((fast_shape[0] > concurrency::ThreadPool::DegreeOfParallelism(ctx->GetOperatorThreadPool()) * 16) &&
-              (std::max(fast_shape[0], fast_shape[1]) >
-               concurrency::ThreadPool::DegreeOfParallelism(ctx->GetOperatorThreadPool()) * 256)) {
+          if (rk_krk_scale_to_any_shape ||
+              ((fast_shape[0] > concurrency::ThreadPool::DegreeOfParallelism(ctx->GetOperatorThreadPool()) * 16) &&
+               (std::max(fast_shape[0], fast_shape[1]) >
+                concurrency::ThreadPool::DegreeOfParallelism(ctx->GetOperatorThreadPool()) * 256))) {
             // See benchmarks in PR #7719.
             case_rk(*input, fast_shape, *output, ctx->GetOperatorThreadPool());
             return true;
@@ -818,7 +1227,8 @@ bool CommonFastReduceSwitch(OpKernelContext* ctx,
         }
         case FastReduceKind::kKRK:
           ValidateFastReduceKRK(fast_shape, *output);
-          if (fast_shape[0] >= std::max(2, concurrency::ThreadPool::DegreeOfParallelism(ctx->GetOperatorThreadPool()))) {
+          if (rk_krk_scale_to_any_shape ||
+              fast_shape[0] >= std::max(2, concurrency::ThreadPool::DegreeOfParallelism(ctx->GetOperatorThreadPool()))) {
             // See benchmarks in PR #7719.
             case_krk(*input, fast_shape, *output, ctx->GetOperatorThreadPool());
             return true;
@@ -856,7 +1266,8 @@ bool CommonFastReduce(OpKernelContext* ctx,
                       TensorShapeVector& fast_axes) {
   return CommonFastReduceSwitch(ctx, axes_, keepdims_, noop_with_empty_axes,
                                 fast_kind, fast_shape, output_shape, fast_axes,
-                                AGG::WhichFastReduce(), &AGG::FastReduceKR, &AGG::FastReduceRK,
+                                AGG::WhichFastReduce(), AGG::FastReduceRKAndKRKScaleToAnyShape(),
+                                &AGG::FastReduceKR, &AGG::FastReduceRK,
                                 &AGG::FastReduceKRK, &AGG::FastReduceRKR);
 }
 
@@ -1150,8 +1561,9 @@ std::unique_ptr<Tensor> ReduceSum<T>::Impl(const Tensor& input, gsl::span<const 
       }
       case FastReduceKind::kRK:
         ValidateFastReduceRK(fast_shape, *output);
-        if (std::max(fast_shape[0], fast_shape[1]) >
-            concurrency::ThreadPool::DegreeOfParallelism(tp) * 256) {
+        if (ReduceAggregatorSum<T>::FastReduceRKAndKRKScaleToAnyShape() ||
+            std::max(fast_shape[0], fast_shape[1]) >
+                concurrency::ThreadPool::DegreeOfParallelism(tp) * 256) {
           // See benchmarks in PR #7719.
           ReduceAggregatorSum<T>::FastReduceRK(input, fast_shape, *output, tp);
           return output;
@@ -1160,7 +1572,8 @@ std::unique_ptr<Tensor> ReduceSum<T>::Impl(const Tensor& input, gsl::span<const 
         }
       case FastReduceKind::kKRK:
         ValidateFastReduceKRK(fast_shape, *output);
-        if (fast_shape[0] >= std::max(2, concurrency::ThreadPool::DegreeOfParallelism(tp))) {
+        if (ReduceAggregatorSum<T>::FastReduceRKAndKRKScaleToAnyShape() ||
+            fast_shape[0] >= std::max(2, concurrency::ThreadPool::DegreeOfParallelism(tp))) {
           // See benchmarks in PR #7719.
           ReduceAggregatorSum<T>::FastReduceKRK(input, fast_shape, *output, tp);
           return output;

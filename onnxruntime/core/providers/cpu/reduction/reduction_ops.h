@@ -4,12 +4,15 @@
 #ifndef CORE_PROVIDERS_CPU_REDUCTION_OPS_H
 #define CORE_PROVIDERS_CPU_REDUCTION_OPS_H
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <type_traits>
+#include <vector>
 
 #ifndef SHARED_PROVIDER
 #include "core/common/common.h"
+#include "core/common/cpuid_info.h"
 #include "core/common/optional.h"
 #include "core/framework/op_kernel.h"
 #include "core/providers/cpu/containers.h"
@@ -165,6 +168,9 @@ class ReduceAggregatorBase {
  public:
   // Fast reduction: see OptimizeShapeForFastReduce's comment.
   static inline FastReduceKind WhichFastReduce() { return FastReduceKind::kNone; }
+  // When false, FastReduceRK and FastReduceKRK are only used for shapes large enough to amortize their
+  // parallelization overhead.
+  static inline bool FastReduceRKAndKRKScaleToAnyShape() { return false; }
   static void FastReduceKR(const Tensor&, const gsl::span<const int64_t>&, Tensor&, concurrency::ThreadPool*);
   static void FastReduceRK(const Tensor&, const gsl::span<const int64_t>&, Tensor&, concurrency::ThreadPool*);
   static void FastReduceKRK(const Tensor&, const gsl::span<const int64_t>&, Tensor&, concurrency::ThreadPool*);
@@ -301,6 +307,9 @@ class ReduceAggregatorSum : public ReduceAggregator<T, T> {
     return FastReduceKind::kKR | FastReduceKind::kRK | FastReduceKind::kKRK | FastReduceKind::kRKR;
   }
 
+  // The floating-point FastReduceRK/FastReduceKRK split any shape into tasks of bounded size.
+  static inline bool FastReduceRKAndKRKScaleToAnyShape() { return !std::is_integral_v<T>; }
+
   static void FastReduceKR(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
                            Tensor& output, concurrency::ThreadPool* tp) {
     const T* data = input.Data<T>();
@@ -344,27 +353,132 @@ class ReduceAggregatorSum : public ReduceAggregator<T, T> {
             }
           });
     } else {
-      memcpy(out, data, SafeInt<size_t>(N) * sizeof(T));
-      concurrency::ThreadPool::TryParallelFor(
-          tp, onnxruntime::narrow<std::ptrdiff_t>(N), ParallelReduceFastCost(1, n_rows, sizeof(T), 6),
-          [data, out, N, n_rows](ptrdiff_t begin, ptrdiff_t end) {
-            for (int64_t row = 1; row < n_rows; ++row) {
-              EigenVectorArrayMap<T>(out + begin, end - begin) += ConstEigenVectorArrayMap<T>(
-                  data + row * N + begin, end - begin);
+      FastReduceRKFloat(data, out, 1, n_rows, N, tp);
+    }
+  }
+
+ private:
+  // Reduces the middle axis of a [n_batch, n_rows, N] tensor into [n_batch, N] (RK is the n_batch == 1 case).
+  // The work is split into (batch, row block, column tile) tasks so that each task streams long contiguous
+  // row segments. Splitting only across columns gives each thread a short strided segment of every row,
+  // which defeats hardware prefetching and makes the multi-threaded reduction slower than one thread
+  // when the kept dimension is small. Partial sums of row blocks are combined in a second pass.
+  static void FastReduceRKFloat(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N,
+                                concurrency::ThreadPool* tp) {
+    // Column tile size in elements; keeps a task's accumulator tile resident in L1.
+    constexpr int64_t kMaxColTile = 2048;
+    // Inputs with at most this many elements are reduced by a single task.
+    constexpr int64_t kMinElementsPerTask = 32768;
+    // Input elements per (row block, column tile) task: about kTargetTasks tasks for mid-sized inputs, clamped so
+    // tasks stay long enough to amortize their overhead and short enough to keep large inputs well balanced.
+    constexpr int64_t kTargetTasks = 16;
+    constexpr int64_t kMinTaskElements = 65536;
+    constexpr int64_t kMaxTaskElements = 262144;
+
+    if (n_batch == 0 || n_rows == 0 || N == 0) {
+      return;
+    }
+    const bool is_small = n_batch * n_rows * N <= kMinElementsPerTask;
+    if (is_small) {
+      tp = nullptr;
+    }
+    // The row partition depends only on the shape so that the summation order, and therefore the result, does not
+    // depend on the number of threads.
+    const int64_t canonical_col_tiles = is_small ? 1 : (N + kMaxColTile - 1) / kMaxColTile;
+    const int64_t canonical_col_tile = (N + canonical_col_tiles - 1) / canonical_col_tiles;
+    const int64_t elements_per_task =
+        std::clamp(n_batch * n_rows * N / kTargetTasks, kMinTaskElements, kMaxTaskElements);
+    const int64_t rows_per_block =
+        is_small ? n_rows : std::min(n_rows, std::max<int64_t>(1, elements_per_task / canonical_col_tile));
+    const int64_t n_row_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
+
+    // Each task sums its rows as a GEMV with a vector of ones, which uses MLAS's M == 1 kernel. Small inputs use
+    // a plain loop to avoid the GEMV setup cost.
+    const bool use_gemv = !is_small && N <= std::numeric_limits<int>::max() &&
+                          rows_per_block <= std::numeric_limits<int>::max();
+
+    // Column tiling may follow the thread count only where a column's result does not depend on how the columns
+    // are grouped: the plain loop and the second pass are element-wise, and the MLAS AVX M == 1 SGEMM kernel
+    // accumulates each column in the same order regardless of the GEMV width. Other GEMV paths (SSE-only and
+    // non-x86 SGEMM, DGEMM) may block K by N, so they keep the canonical tiles.
+    bool col_grouping_invariant = !use_gemv;
+#if (defined(_M_AMD64) || defined(__x86_64__)) && !defined(FORCE_GENERIC_ALGORITHMS)
+    if constexpr (std::is_same_v<T, float>) {
+      col_grouping_invariant = col_grouping_invariant || CPUIDInfo::GetCPUIDInfo().HasAVX();
+    }
+#endif
+    // Full rows give each GEMV the longest contiguous stream when batches and row blocks already provide enough
+    // tasks for the available threads.
+    const int64_t n_col_tiles =
+        col_grouping_invariant && n_batch * n_row_blocks >= concurrency::ThreadPool::DegreeOfParallelism(tp)
+            ? 1
+            : canonical_col_tiles;
+    const int64_t col_tile = (N + n_col_tiles - 1) / n_col_tiles;
+    const int64_t tasks_per_batch = n_row_blocks * n_col_tiles;
+
+    // Row block 0 accumulates directly into the output; the others use scratch buffers.
+    std::vector<T> partials(SafeInt<size_t>(n_batch) * (n_row_blocks - 1) * onnxruntime::narrow<size_t>(N));
+    T* partials_data = partials.data();
+    std::vector<T> ones(use_gemv ? onnxruntime::narrow<size_t>(rows_per_block) : 0, static_cast<T>(1));
+    const T* ones_data = ones.data();
+
+    concurrency::ThreadPool::TrySimpleParallelFor(
+        tp, onnxruntime::narrow<std::ptrdiff_t>(n_batch * tasks_per_batch),
+        [=](std::ptrdiff_t task) {
+          const int64_t batch = task / tasks_per_batch;
+          const int64_t row_block = (task % tasks_per_batch) / n_col_tiles;
+          const int64_t c0 = (task % n_col_tiles) * col_tile;
+          const int64_t width = std::min(col_tile, N - c0);
+          const int64_t r_begin = row_block * rows_per_block;
+          const int64_t r_end = std::min(n_rows, r_begin + rows_per_block);
+
+          T* acc_data = (row_block == 0 ? out + batch * N
+                                        : partials_data + (batch * (n_row_blocks - 1) + row_block - 1) * N) +
+                        c0;
+          const T* p = data + (batch * n_rows + r_begin) * N + c0;
+          if (use_gemv) {
+            const auto k = onnxruntime::narrow<int>(r_end - r_begin);
+            math::GemmEx<T, concurrency::ThreadPool>(CblasNoTrans, CblasNoTrans, 1, width, k, static_cast<T>(1),
+                                                     ones_data, k, p, onnxruntime::narrow<int>(N),
+                                                     static_cast<T>(0), acc_data, onnxruntime::narrow<int>(width),
+                                                     nullptr, nullptr);
+            return;
+          }
+          EigenVectorArrayMap<T> acc(acc_data, width);
+          acc = ConstEigenVectorArrayMap<T>(p, width);
+          p += N;
+          // Add rows one at a time, in order, so small inputs give bitwise the same result as the generic path.
+          for (int64_t r = r_begin + 1; r < r_end; ++r, p += N) {
+            acc += ConstEigenVectorArrayMap<T>(p, width);
+          }
+        });
+
+    if (n_row_blocks > 1) {
+      concurrency::ThreadPool::TrySimpleParallelFor(
+          tp, onnxruntime::narrow<std::ptrdiff_t>(n_batch * n_col_tiles),
+          [=](std::ptrdiff_t task) {
+            const int64_t batch = task / n_col_tiles;
+            const int64_t c0 = (task % n_col_tiles) * col_tile;
+            const int64_t width = std::min(col_tile, N - c0);
+            EigenVectorArrayMap<T> acc(out + batch * N + c0, width);
+            const T* partial = partials_data + batch * (n_row_blocks - 1) * N + c0;
+            for (int64_t b = 0; b < n_row_blocks - 1; ++b, partial += N) {
+              acc += ConstEigenVectorArrayMap<T>(partial, width);
             }
           });
     }
   }
 
+ public:
   static void FastReduceKRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
                             Tensor& output, concurrency::ThreadPool* tp) {
     int64_t N = fast_shape[2];
     const T* data = input.Data<T>();
-    int64_t stridei = fast_shape[1] * fast_shape[2];
-    int64_t strideo = fast_shape[2];
     T* out = output.MutableData<T>();
 
     if constexpr (std::is_integral_v<T>) {
+      int64_t stridei = fast_shape[1] * fast_shape[2];
+      int64_t strideo = fast_shape[2];
       // Accumulate the middle dimension in double to avoid signed overflow UB.
       concurrency::ThreadPool::TryParallelFor(
           tp, onnxruntime::narrow<ptrdiff_t>(fast_shape[0]),
@@ -389,18 +503,7 @@ class ReduceAggregatorSum : public ReduceAggregator<T, T> {
             }
           });
     } else {
-      std::vector<T> one(onnxruntime::narrow<size_t>(fast_shape[1]), 1);
-      concurrency::ThreadPool::TryParallelFor(
-          tp, onnxruntime::narrow<ptrdiff_t>(fast_shape[0]),
-          ParallelReduceFastCost(fast_shape[1], fast_shape[2], sizeof(T), 6),
-          [one, data, fast_shape, stridei, strideo, out, N](ptrdiff_t begin, ptrdiff_t last) {
-            for (ptrdiff_t d = begin; d < last; ++d) {
-              math::MatMul<T>(1, onnxruntime::narrow<ptrdiff_t>(N),
-                              onnxruntime::narrow<ptrdiff_t>(fast_shape[1]),
-                              one.data(), data + stridei * d,
-                              out + strideo * d, nullptr, nullptr);
-            }
-          });
+      FastReduceRKFloat(data, out, fast_shape[0], fast_shape[1], N, tp);
     }
   }
 
@@ -447,6 +550,23 @@ class ReduceAggregatorSum : public ReduceAggregator<T, T> {
     }
   }
 };
+
+// Float/double RK/KRK helpers: reduce the middle axis of a [n_batch, n_rows, N] tensor into [n_batch, N].
+// The partition into tasks depends only on the shape, so results do not depend on the number of threads.
+// Max/Min apply the same left fold as the generic ReduceMax/ReduceMin loops, so NaN and signed-zero handling match.
+template <typename T>
+void MaxFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N, concurrency::ThreadPool* tp);
+template <typename T>
+void MinFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N, concurrency::ThreadPool* tp);
+template <typename T>
+void SumAbsFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N,
+                        concurrency::ThreadPool* tp);
+template <typename T>
+void SumSquareFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N,
+                           concurrency::ThreadPool* tp);
+template <typename T>
+void L2NormFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N,
+                        concurrency::ThreadPool* tp);
 
 template <typename T, typename TVAL = T>
 class ReduceAggregatorSumSquare : public ReduceAggregator<T, TVAL> {
@@ -511,6 +631,32 @@ class ReduceAggregatorSumSquare : public ReduceAggregator<T, TVAL> {
   }
   static void fill_for_empty_set(Tensor& output) {
     EigenMap<T>(output).array() = static_cast<T>(0);
+  }
+
+  // Fast reduction for float/double: RK and KRK only, KR already uses aggall in the generic loop.
+  static constexpr bool kHasRowFastPath = std::is_floating_point_v<T> && std::is_same_v<T, TVAL>;
+  static inline FastReduceKind WhichFastReduce() {
+    return kHasRowFastPath ? FastReduceKind::kRK | FastReduceKind::kKRK : FastReduceKind::kNone;
+  }
+  static inline bool FastReduceRKAndKRKScaleToAnyShape() { return kHasRowFastPath; }
+
+  static void FastReduceRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                           Tensor& output, concurrency::ThreadPool* tp) {
+    if constexpr (kHasRowFastPath) {
+      SumSquareFastReduceRK(input.Data<T>(), output.MutableData<T>(), 1, fast_shape[0], fast_shape[1], tp);
+    } else {
+      ReduceAggregatorBase::FastReduceRK(input, fast_shape, output, tp);
+    }
+  }
+
+  static void FastReduceKRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                            Tensor& output, concurrency::ThreadPool* tp) {
+    if constexpr (kHasRowFastPath) {
+      SumSquareFastReduceRK(input.Data<T>(), output.MutableData<T>(), fast_shape[0], fast_shape[1], fast_shape[2],
+                            tp);
+    } else {
+      ReduceAggregatorBase::FastReduceKRK(input, fast_shape, output, tp);
+    }
   }
 };
 
@@ -769,6 +915,8 @@ class ReduceAggregatorMax : public ReduceAggregator<T> {
   static inline FastReduceKind WhichFastReduce() {
     return FastReduceKind::kKR | FastReduceKind::kRK | FastReduceKind::kKRK | FastReduceKind::kRKR;
   }
+  // The float/double FastReduceRK/FastReduceKRK split any shape into tasks of bounded size.
+  static inline bool FastReduceRKAndKRKScaleToAnyShape() { return std::is_floating_point_v<T>; }
 
   static void FastReduceKR(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
                            Tensor& output, concurrency::ThreadPool* tp) {
@@ -796,6 +944,24 @@ class ReduceAggregatorMax : public ReduceAggregator<T> {
 
   static void FastReduceRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
                            Tensor& output, concurrency::ThreadPool* tp) {
+    if constexpr (std::is_floating_point_v<T>) {
+      MaxFastReduceRK(input.Data<T>(), output.MutableData<T>(), 1, fast_shape[0], fast_shape[1], tp);
+    } else {
+      FastReduceRKNonFloat(input, fast_shape, output, tp);
+    }
+  }
+
+  static void FastReduceKRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                            Tensor& output, concurrency::ThreadPool* tp) {
+    if constexpr (std::is_floating_point_v<T>) {
+      MaxFastReduceRK(input.Data<T>(), output.MutableData<T>(), fast_shape[0], fast_shape[1], fast_shape[2], tp);
+    } else {
+      FastReduceKRKNonFloat(input, fast_shape, output, tp);
+    }
+  }
+
+  static void FastReduceRKNonFloat(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                                   Tensor& output, concurrency::ThreadPool* tp) {
     int64_t n_rows = fast_shape[0];
     int64_t N = fast_shape[1];
     const T* data = input.Data<T>();
@@ -820,8 +986,8 @@ class ReduceAggregatorMax : public ReduceAggregator<T> {
         });
   }
 
-  static void FastReduceKRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
-                            Tensor& output, concurrency::ThreadPool* tp) {
+  static void FastReduceKRKNonFloat(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                                    Tensor& output, concurrency::ThreadPool* tp) {
     const T* data = input.Data<T>();
     T* out = output.MutableData<T>();
     int64_t stridei = fast_shape[1] * fast_shape[2];
@@ -983,6 +1149,8 @@ class ReduceAggregatorMin : public ReduceAggregator<T, T> {
   static inline FastReduceKind WhichFastReduce() {
     return FastReduceKind::kKR | FastReduceKind::kRK | FastReduceKind::kKRK | FastReduceKind::kRKR;
   }
+  // The float/double FastReduceRK/FastReduceKRK split any shape into tasks of bounded size.
+  static inline bool FastReduceRKAndKRKScaleToAnyShape() { return std::is_floating_point_v<T>; }
 
   static void FastReduceKR(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
                            Tensor& output, concurrency::ThreadPool* tp) {
@@ -1010,6 +1178,24 @@ class ReduceAggregatorMin : public ReduceAggregator<T, T> {
 
   static void FastReduceRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
                            Tensor& output, concurrency::ThreadPool* tp) {
+    if constexpr (std::is_floating_point_v<T>) {
+      MinFastReduceRK(input.Data<T>(), output.MutableData<T>(), 1, fast_shape[0], fast_shape[1], tp);
+    } else {
+      FastReduceRKNonFloat(input, fast_shape, output, tp);
+    }
+  }
+
+  static void FastReduceKRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                            Tensor& output, concurrency::ThreadPool* tp) {
+    if constexpr (std::is_floating_point_v<T>) {
+      MinFastReduceRK(input.Data<T>(), output.MutableData<T>(), fast_shape[0], fast_shape[1], fast_shape[2], tp);
+    } else {
+      FastReduceKRKNonFloat(input, fast_shape, output, tp);
+    }
+  }
+
+  static void FastReduceRKNonFloat(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                                   Tensor& output, concurrency::ThreadPool* tp) {
     int64_t n_rows = fast_shape[0];
     int64_t N = fast_shape[1];
     const T* data = input.Data<T>();
@@ -1034,8 +1220,8 @@ class ReduceAggregatorMin : public ReduceAggregator<T, T> {
         });
   }
 
-  static void FastReduceKRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
-                            Tensor& output, concurrency::ThreadPool* tp) {
+  static void FastReduceKRKNonFloat(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                                    Tensor& output, concurrency::ThreadPool* tp) {
     const T* data = input.Data<T>();
     T* out = output.MutableData<T>();
     int64_t stridei = fast_shape[1] * fast_shape[2];
@@ -1218,6 +1404,30 @@ class ReduceAggregatorL1 : public ReduceAggregator<T, T> {
   static void fill_for_empty_set(Tensor& output) {
     EigenMap<T>(output).array() = static_cast<T>(0);
   }
+
+  // Fast reduction for float/double: RK and KRK only, KR already uses aggall in the generic loop.
+  static inline FastReduceKind WhichFastReduce() {
+    return std::is_floating_point_v<T> ? FastReduceKind::kRK | FastReduceKind::kKRK : FastReduceKind::kNone;
+  }
+  static inline bool FastReduceRKAndKRKScaleToAnyShape() { return std::is_floating_point_v<T>; }
+
+  static void FastReduceRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                           Tensor& output, concurrency::ThreadPool* tp) {
+    if constexpr (std::is_floating_point_v<T>) {
+      SumAbsFastReduceRK(input.Data<T>(), output.MutableData<T>(), 1, fast_shape[0], fast_shape[1], tp);
+    } else {
+      ReduceAggregatorBase::FastReduceRK(input, fast_shape, output, tp);
+    }
+  }
+
+  static void FastReduceKRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                            Tensor& output, concurrency::ThreadPool* tp) {
+    if constexpr (std::is_floating_point_v<T>) {
+      SumAbsFastReduceRK(input.Data<T>(), output.MutableData<T>(), fast_shape[0], fast_shape[1], fast_shape[2], tp);
+    } else {
+      ReduceAggregatorBase::FastReduceKRK(input, fast_shape, output, tp);
+    }
+  }
 };
 
 template <typename T>
@@ -1307,6 +1517,30 @@ class ReduceAggregatorL2 : public ReduceAggregator<T, T> {
   static void fill_for_empty_set(Tensor& output) {
     EigenMap<T>(output).array() = static_cast<T>(0);
   }
+
+  // Fast reduction for float/double: RK and KRK only, KR already uses aggall in the generic loop.
+  static inline FastReduceKind WhichFastReduce() {
+    return std::is_floating_point_v<T> ? FastReduceKind::kRK | FastReduceKind::kKRK : FastReduceKind::kNone;
+  }
+  static inline bool FastReduceRKAndKRKScaleToAnyShape() { return std::is_floating_point_v<T>; }
+
+  static void FastReduceRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                           Tensor& output, concurrency::ThreadPool* tp) {
+    if constexpr (std::is_floating_point_v<T>) {
+      L2NormFastReduceRK(input.Data<T>(), output.MutableData<T>(), 1, fast_shape[0], fast_shape[1], tp);
+    } else {
+      ReduceAggregatorBase::FastReduceRK(input, fast_shape, output, tp);
+    }
+  }
+
+  static void FastReduceKRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                            Tensor& output, concurrency::ThreadPool* tp) {
+    if constexpr (std::is_floating_point_v<T>) {
+      L2NormFastReduceRK(input.Data<T>(), output.MutableData<T>(), fast_shape[0], fast_shape[1], fast_shape[2], tp);
+    } else {
+      ReduceAggregatorBase::FastReduceKRK(input, fast_shape, output, tp);
+    }
+  }
 };
 
 template <typename T>
@@ -1387,7 +1621,53 @@ class ReduceAggregatorLogSum : public ReduceAggregator<T, T> {
       EigenMap<T>(output).array() = -std::numeric_limits<T>::infinity();
     }
   }
+
+  // Fast reduction for float/double: ReduceSum's RK/KRK paths followed by log. KR already uses aggall in the
+  // generic loop.
+  static inline FastReduceKind WhichFastReduce() {
+    return std::is_floating_point_v<T> ? FastReduceKind::kRK | FastReduceKind::kKRK : FastReduceKind::kNone;
+  }
+  static inline bool FastReduceRKAndKRKScaleToAnyShape() { return std::is_floating_point_v<T>; }
+
+  static void FastReduceRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                           Tensor& output, concurrency::ThreadPool* tp) {
+    if constexpr (std::is_floating_point_v<T>) {
+      ReduceAggregatorSum<T>::FastReduceRK(input, fast_shape, output, tp);
+      LogInPlace(output, tp);
+    } else {
+      ReduceAggregatorBase::FastReduceRK(input, fast_shape, output, tp);
+    }
+  }
+
+  static void FastReduceKRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                            Tensor& output, concurrency::ThreadPool* tp) {
+    if constexpr (std::is_floating_point_v<T>) {
+      ReduceAggregatorSum<T>::FastReduceKRK(input, fast_shape, output, tp);
+      LogInPlace(output, tp);
+    } else {
+      ReduceAggregatorBase::FastReduceKRK(input, fast_shape, output, tp);
+    }
+  }
+
+ private:
+  static void LogInPlace(Tensor& output, concurrency::ThreadPool* tp) {
+    T* out = output.MutableData<T>();
+    // log of a negative or zero sum takes a slow path in many C runtimes, so cost it generously.
+    concurrency::ThreadPool::TryParallelFor(
+        tp, output.Shape().Size(), TensorOpCost{static_cast<double>(sizeof(T)), static_cast<double>(sizeof(T)), 50.0},
+        [out](std::ptrdiff_t begin, std::ptrdiff_t end) {
+          for (std::ptrdiff_t i = begin; i < end; ++i) {
+            out[i] = reduce_log<T>(out[i]);
+          }
+        });
+  }
 };
+
+template <typename T>
+void LogSumExpFastReduceKR(const T* data, T* out, int64_t n_rows, int64_t N, concurrency::ThreadPool* tp);
+template <typename T>
+void LogSumExpFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N,
+                           concurrency::ThreadPool* tp);
 
 template <typename T>
 class ReduceAggregatorLogSumExp : public ReduceAggregator<T, T> {
@@ -1397,7 +1677,9 @@ class ReduceAggregatorLogSumExp : public ReduceAggregator<T, T> {
 
  public:
   inline ReduceAggregatorLogSumExp(int64_t N, const T& init) : ReduceAggregator<T, T>(N, 0) {
-    max_ = reduce_isinf(init) ? this->accumulator_ : init;
+    // update0 skips infinite values. Starting from lowest() rather than 0 keeps a leading infinite value from
+    // forcing the maximum to 0, which would make exp(x - max_) underflow when all finite values are very negative.
+    max_ = reduce_isinf(init) ? std::numeric_limits<T>::lowest() : init;
   }
   inline T aggall(const T* from_data) {
     max_ = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(
@@ -1473,6 +1755,46 @@ class ReduceAggregatorLogSumExp : public ReduceAggregator<T, T> {
       EigenMap<T>(output).array() = std::numeric_limits<T>::min();
     } else {
       EigenMap<T>(output).array() = -std::numeric_limits<T>::infinity();
+    }
+  }
+
+  static inline FastReduceKind WhichFastReduce() {
+    if constexpr (std::is_floating_point_v<T>) {
+      return FastReduceKind::kKR | FastReduceKind::kRK | FastReduceKind::kKRK;
+    } else {
+      return FastReduceKind::kNone;
+    }
+  }
+
+  // The partition of the floating-point fast paths depends only on the shape, so the result does not depend on
+  // the number of threads.
+  static inline bool FastReduceRKAndKRKScaleToAnyShape() { return std::is_floating_point_v<T>; }
+
+  static void FastReduceKR(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                           Tensor& output, concurrency::ThreadPool* tp) {
+    if constexpr (std::is_floating_point_v<T>) {
+      LogSumExpFastReduceKR(input.Data<T>(), output.MutableData<T>(), fast_shape[0], fast_shape[1], tp);
+    } else {
+      ReduceAggregatorBase::FastReduceKR(input, fast_shape, output, tp);
+    }
+  }
+
+  static void FastReduceRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                           Tensor& output, concurrency::ThreadPool* tp) {
+    if constexpr (std::is_floating_point_v<T>) {
+      LogSumExpFastReduceRK(input.Data<T>(), output.MutableData<T>(), 1, fast_shape[0], fast_shape[1], tp);
+    } else {
+      ReduceAggregatorBase::FastReduceRK(input, fast_shape, output, tp);
+    }
+  }
+
+  static void FastReduceKRK(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
+                            Tensor& output, concurrency::ThreadPool* tp) {
+    if constexpr (std::is_floating_point_v<T>) {
+      LogSumExpFastReduceRK(input.Data<T>(), output.MutableData<T>(), fast_shape[0], fast_shape[1], fast_shape[2],
+                            tp);
+    } else {
+      ReduceAggregatorBase::FastReduceKRK(input, fast_shape, output, tp);
     }
   }
 };
