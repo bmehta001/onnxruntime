@@ -123,7 +123,6 @@ struct FuncMin {
   }
 };
 
-
 template <typename T>
 __global__ void _ScatterNDKernel(
     T* output_data,
