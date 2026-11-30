@@ -4,6 +4,7 @@
 #include "gtest/gtest.h"
 #include "core/providers/cpu/tensor/scatter_nd.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/util/include/default_providers.h"
 
 namespace onnxruntime {
 namespace test {
@@ -307,6 +308,85 @@ TEST(ScatterNDOpTest, ScatterND_nonempty_indices_reject_indexed_zero_dimension) 
   ASSERT_FALSE(status.IsOK());
   EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr(
                                          "indices must be empty when an indexed data dimension has size 0"));
+}
+
+// Enough indices for offset preparation to be split across threads.
+TEST(ScatterNDOpTest, ScatterND_18_add_many_scalar_updates_neg_and_duplicate_indices) {
+  constexpr int64_t kRows = 64;
+  constexpr int64_t kCols = 48;
+  constexpr int64_t kNumUpdates = 20000;
+  std::vector<int32_t> data(kRows * kCols);
+  for (size_t i = 0; i < data.size(); ++i) {
+    data[i] = static_cast<int32_t>(i % 5);
+  }
+  std::vector<int64_t> indices(kNumUpdates * 2);
+  std::vector<int32_t> updates(kNumUpdates);
+  std::vector<int32_t> expected = data;
+  for (int64_t u = 0; u < kNumUpdates; ++u) {
+    const int64_t r = (u * 7) % kRows;
+    const int64_t c = (u * 13) % kCols;
+    indices[2 * u] = (u % 2 == 0) ? r - kRows : r;
+    indices[2 * u + 1] = (u % 3 == 0) ? c - kCols : c;
+    updates[u] = static_cast<int32_t>(u % 9) - 4;
+    expected[r * kCols + c] += updates[u];
+  }
+
+  OpTester test("ScatterND", 18);
+  test.AddAttribute("reduction", "add");
+  test.AddInput<int32_t>("data", {kRows, kCols}, data);
+  test.AddInput<int64_t>("indices", {kNumUpdates, 2}, indices);
+  test.AddInput<int32_t>("updates", {kNumUpdates}, updates);
+  test.AddOutput<int32_t>("output", {kRows, kCols}, expected);
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+}
+
+// Large duplicated row slices with a reduction, so each slice is split across threads.
+TEST(ScatterNDOpTest, ScatterND_18_mul_duplicate_row_slices) {
+  constexpr int64_t kRows = 8;
+  constexpr int64_t kCols = 4100;
+  constexpr int64_t kNumUpdates = 64;
+  std::vector<int64_t> data(kRows * kCols);
+  for (size_t i = 0; i < data.size(); ++i) {
+    data[i] = static_cast<int64_t>(i % 3) + 1;
+  }
+  std::vector<int64_t> indices(kNumUpdates);
+  std::vector<int64_t> updates(kNumUpdates * kCols);
+  std::vector<int64_t> expected = data;
+  for (int64_t u = 0; u < kNumUpdates; ++u) {
+    const int64_t r = (u * 3) % kRows;
+    indices[u] = (u % 2 == 0) ? r - kRows : r;
+    for (int64_t c = 0; c < kCols; ++c) {
+      const int64_t v = ((u + c) % 3 == 0) ? -1 : 1;
+      updates[u * kCols + c] = v;
+      expected[r * kCols + c] *= v;
+    }
+  }
+
+  OpTester test("ScatterND", 18);
+  test.AddAttribute("reduction", "mul");
+  test.AddInput<int64_t>("data", {kRows, kCols}, data);
+  test.AddInput<int64_t>("indices", {kNumUpdates, 1}, indices);
+  test.AddInput<int64_t>("updates", {kNumUpdates, kCols}, updates);
+  test.AddOutput<int64_t>("output", {kRows, kCols}, expected);
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+}
+
+TEST(ScatterNDOpTest, ScatterND_invalid_index_among_many) {
+  constexpr int64_t kNumUpdates = 20000;
+  std::vector<int64_t> indices(kNumUpdates);
+  for (int64_t u = 0; u < kNumUpdates; ++u) {
+    indices[u] = u % 16;
+  }
+  indices[kNumUpdates / 2 + 1] = 16;
+
+  OpTester test("ScatterND", 18);
+  test.AddInput<float>("data", {16}, std::vector<float>(16, 0.f));
+  test.AddInput<int64_t>("indices", {kNumUpdates, 1}, indices);
+  test.AddInput<float>("updates", {kNumUpdates}, std::vector<float>(kNumUpdates, 1.f));
+  test.AddOutput<float>("output", {16}, std::vector<float>(16, 0.f));
+  test.ConfigEp(DefaultCpuExecutionProvider())
+      .Config(OpTester::ExpectResult::kExpectFailure, "invalid indice found, indice = 16")
+      .RunWithConfig();
 }
 
 }  // namespace test

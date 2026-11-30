@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 // https://github.com/onnx/onnx/blob/main/docs/Operators.md#Scatter
+#include <algorithm>
 #include <atomic>
 #include <type_traits>
 #include <core/common/safeint.h>
@@ -323,9 +324,9 @@ Status ScatterData(
   // Compute outer_size (product of dims before axis) and inner_size (product of dims after axis).
   // For ScatterElements with axis=a:
   //   output[i0]...[indices[i0..iN]][...][iN] = updates[i0][...][iN]
-  // Work units identified by (outer_idx, inner_idx) are completely independent:
+  // Positions identified by (outer_idx, inner_idx) are completely independent:
   // they never write to the same output element, even with reductions.
-  // This allows safe parallelization over outer_size * inner_size work units.
+  // This allows safe parallelization over any partition of outer_size * inner_size.
   int64_t outer_size = 1;
   for (int64_t i = 0; i < axis; ++i) {
     outer_size *= upd_shape[narrow<size_t>(i)];
@@ -354,63 +355,75 @@ Status ScatterData(
     }
   }
 
-  const int64_t total_work_units = outer_size * inner_size;
   const int64_t input_axis_stride = input_strides[narrow<size_t>(axis)];
   const int64_t upd_axis_stride = upd_strides[narrow<size_t>(axis)];
 
-  // Parallelize over independent work units.
-  // Each work unit processes axis_size elements along the scatter axis.
-  // Cost per unit is proportional to axis_size (number of scatter ops per work unit).
+  // When axis is not the innermost dim, each work unit owns one contiguous innermost run (stride 1 in both
+  // updates and output) and walks the axis in the outer loop, so reads and writes stay sequential.
+  // The per-element update order along the axis is unchanged, so reductions produce the same result.
+  const bool axis_is_last = static_cast<size_t>(axis) == num_dims - 1;
+  const int64_t run_size = axis_is_last ? 1 : upd_shape[num_dims - 1];
+  const int64_t inner_rows = inner_size / run_size;
+  const int64_t inner_row_last_dim = axis_is_last ? axis : static_cast<int64_t>(num_dims) - 2;
+  const int64_t num_rows = outer_size * inner_rows;
+
+  // Split runs into blocks when there are too few rows to keep the thread pool busy.
+  const auto ceil_div = [](int64_t a, int64_t b) { return (a + b - 1) / b; };
+  constexpr int64_t kMinBlockSize = 16;
+  const int64_t target_units = 4 * static_cast<int64_t>(concurrency::ThreadPool::DegreeOfParallelism(tp));
+  int64_t blocks_per_run = 1;
+  if (num_rows < target_units) {
+    blocks_per_run = std::max<int64_t>(1, std::min(ceil_div(target_units, num_rows), run_size / kMinBlockSize));
+  }
+  const int64_t block_size = ceil_div(run_size, blocks_per_run);
+  blocks_per_run = ceil_div(run_size, block_size);
+  const int64_t total_work_units = num_rows * blocks_per_run;
+
   concurrency::ThreadPool::TryParallelFor(
-      tp, narrow<std::ptrdiff_t>(total_work_units), static_cast<double>(axis_size),
+      tp, narrow<std::ptrdiff_t>(total_work_units), static_cast<double>(axis_size * block_size),
       [&](std::ptrdiff_t first, std::ptrdiff_t last) {
         for (std::ptrdiff_t work_idx = first; work_idx < last; ++work_idx) {
-          // Decompose work_idx into outer_idx and inner_idx
-          const int64_t outer_idx = static_cast<int64_t>(work_idx) / inner_size;
-          const int64_t inner_idx = static_cast<int64_t>(work_idx) % inner_size;
+          const int64_t row_idx = static_cast<int64_t>(work_idx) / blocks_per_run;
+          const int64_t block_begin = (static_cast<int64_t>(work_idx) % blocks_per_run) * block_size;
+          const int64_t block_end = std::min(run_size, block_begin + block_size);
+          int64_t outer_remain = row_idx / inner_rows;
+          int64_t inner_remain = row_idx % inner_rows;
 
-          // Compute the base offset in the output for dimensions outside the axis.
-          // For dims before axis: determined by outer_idx
-          // For dims after axis: determined by inner_idx
           int64_t dst_base_offset = 0;
-          int64_t outer_remain = outer_idx;
-          for (int64_t d = axis - 1; d >= 0; --d) {
-            const auto dim_size = upd_shape[narrow<size_t>(d)];
-            const auto coord = outer_remain % dim_size;
-            outer_remain /= dim_size;
-            dst_base_offset += coord * input_strides[narrow<size_t>(d)];
-          }
-          int64_t inner_remain = inner_idx;
-          for (int64_t d = int64_t(num_dims) - 1; d > axis; --d) {
-            const auto dim_size = upd_shape[narrow<size_t>(d)];
-            const auto coord = inner_remain % dim_size;
-            inner_remain /= dim_size;
-            dst_base_offset += coord * input_strides[narrow<size_t>(d)];
-          }
-
-          // Compute the base index into the updates/indices flat array
           int64_t upd_base_offset = 0;
-          outer_remain = outer_idx;
+          for (int64_t d = inner_row_last_dim; d > axis; --d) {
+            const auto dim_size = upd_shape[narrow<size_t>(d)];
+            const auto coord = inner_remain % dim_size;
+            inner_remain /= dim_size;
+            dst_base_offset += coord * input_strides[narrow<size_t>(d)];
+            upd_base_offset += coord * upd_strides[narrow<size_t>(d)];
+          }
           for (int64_t d = axis - 1; d >= 0; --d) {
             const auto dim_size = upd_shape[narrow<size_t>(d)];
             const auto coord = outer_remain % dim_size;
             outer_remain /= dim_size;
-            upd_base_offset += coord * upd_strides[narrow<size_t>(d)];
-          }
-          inner_remain = inner_idx;
-          for (int64_t d = int64_t(num_dims) - 1; d > axis; --d) {
-            const auto dim_size = upd_shape[narrow<size_t>(d)];
-            const auto coord = inner_remain % dim_size;
-            inner_remain /= dim_size;
+            dst_base_offset += coord * input_strides[narrow<size_t>(d)];
             upd_base_offset += coord * upd_strides[narrow<size_t>(d)];
           }
 
-          // Process axis_size elements along the axis
+          if (axis_is_last) {
+            const int64_t* row_indices = indices_data.data() + upd_base_offset;
+            const Tdata* row_updates = update_data + upd_base_offset;
+            Tdata* dst_row = dst_base + dst_base_offset;
+            for (int64_t a = 0; a < axis_size; ++a) {
+              func(dst_row + row_indices[a], row_updates + a);
+            }
+            continue;
+          }
+
           for (int64_t a = 0; a < axis_size; ++a) {
-            const int64_t upd_flat_idx = upd_base_offset + a * upd_axis_stride;
-            const int64_t axis_idx = indices_data[narrow<size_t>(upd_flat_idx)];
-            const int64_t dst_offset = dst_base_offset + axis_idx * input_axis_stride;
-            func(dst_base + dst_offset, update_data + upd_flat_idx);
+            const int64_t upd_row = upd_base_offset + a * upd_axis_stride;
+            const int64_t* row_indices = indices_data.data() + upd_row;
+            const Tdata* row_updates = update_data + upd_row;
+            Tdata* dst_row = dst_base + dst_base_offset;
+            for (int64_t j = block_begin; j < block_end; ++j) {
+              func(dst_row + row_indices[j] * input_axis_stride + j, row_updates + j);
+            }
           }
         }
       });

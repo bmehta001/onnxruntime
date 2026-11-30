@@ -415,6 +415,41 @@ TEST(ScatterElements, NoneReductionInt32) {
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
 }
 
+// Non-innermost axis with updates narrower than data in the inner dims, few outer rows (so innermost runs are
+// split across work units), negative indices and duplicate indices.
+TEST(ScatterElements, AddReductionMiddleAxisPartialInnerDims) {
+  const std::vector<int64_t> data_dims{2, 5, 40};
+  const std::vector<int64_t> upd_dims{2, 6, 33};
+  std::vector<int32_t> data(2 * 5 * 40);
+  for (size_t i = 0; i < data.size(); ++i) {
+    data[i] = static_cast<int32_t>(i % 7);
+  }
+  std::vector<int64_t> indices(2 * 6 * 33);
+  std::vector<int32_t> updates(indices.size());
+  std::vector<int32_t> expected = data;
+  for (int64_t i = 0; i < upd_dims[0]; ++i) {
+    for (int64_t a = 0; a < upd_dims[1]; ++a) {
+      for (int64_t k = 0; k < upd_dims[2]; ++k) {
+        const size_t u = static_cast<size_t>((i * upd_dims[1] + a) * upd_dims[2] + k);
+        const int64_t target = (i * 3 + a * 2 + k) % data_dims[1];
+        indices[u] = (u % 3 == 0) ? target - data_dims[1] : target;
+        updates[u] = static_cast<int32_t>(u % 11) + 1;
+        expected[static_cast<size_t>((i * data_dims[1] + target) * data_dims[2] + k)] += updates[u];
+      }
+    }
+  }
+
+  OpTester test("ScatterElements", 18);
+  test.AddAttribute<int64_t>("axis", 1);
+  test.AddAttribute<std::string>("reduction", "add");
+  test.AddInput<int32_t>("data", data_dims, data);
+  test.AddInput<int64_t>("indices", upd_dims, indices);
+  test.AddInput<int32_t>("updates", upd_dims, updates);
+  test.AddOutput<int32_t>("y", data_dims, expected);
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kTensorrtExecutionProvider, kOpenVINOExecutionProvider, kQnnExecutionProvider});
+}
+
 TEST(ScatterElements, MulReductionAxis1) {
   OpTester test("ScatterElements", 18);
   test.AddAttribute<int64_t>("axis", 1);
