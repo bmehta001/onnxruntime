@@ -26,6 +26,21 @@ Status GatherRowsProgram::GenerateShaderCode(ShaderHelper& shader) const {
   return Status::OK();
 }
 
+Status GatherLastAxisProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const auto& data = shader.AddInput("data", ShaderUsage::UseValueTypeAlias);
+  const auto& indices = shader.AddInput("input_indices", ShaderUsage::UseValueTypeAlias);
+  const auto& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias);
+
+  shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size")
+                            << "let row = global_idx / uniforms.indices_size;\n"
+                            << "let indices_offset = global_idx % uniforms.indices_size;\n"
+                            << "var index : input_indices_value_t = " << indices.GetByOffset("indices_offset") << ";\n"
+                            << "if (index < 0) { index += input_indices_value_t(uniforms.axis_dim); }\n"
+                            << "let data_offset = row * uniforms.axis_dim + u32(index);\n"
+                            << output.SetByOffset("global_idx", data.GetByOffset("data_offset"));
+  return Status::OK();
+}
+
 Status GatherProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& data = shader.AddInput("data", ShaderUsage::UseIndicesTypeAlias);
   const auto& indices = shader.AddInput("input_indices", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias);
@@ -137,7 +152,20 @@ Status Gather::ComputeInternal(ComputeContext& context) const {
   const auto& input_shape = p.input_tensor->Shape();
   const bool supports_row_copy = p.input_tensor->IsDataType<float>() || p.input_tensor->IsDataType<MLFloat16>() ||
                                  p.input_tensor->IsDataType<int32_t>() || p.input_tensor->IsDataType<uint32_t>();
-  if (p.axis == 0 && supports_row_copy && input_shape.Size() > 0) {
+  const uint32_t input_rank = onnxruntime::narrow<uint32_t>(input_shape.NumDimensions());
+  const uint32_t axis = onnxruntime::narrow<uint32_t>(p.axis);
+  if (supports_row_copy && input_rank > 0 && axis == input_rank - 1 && input_shape.Size() > 0) {
+    const uint32_t indices_size = onnxruntime::narrow<uint32_t>(p.indices_tensor->Shape().Size());
+    GatherLastAxisProgram program;
+    program.AddInputs({{p.input_tensor, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten},
+                       {p.indices_tensor, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten}})
+        .AddOutput({p.output_tensor, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten})
+        .SetDispatchGroupSize((data_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE)
+        .AddUniformVariables({{data_size}, {onnxruntime::narrow<uint32_t>(input_shape[input_rank - 1])}, {indices_size}});
+    return context.RunProgram(program);
+  }
+
+  if (axis == 0 && supports_row_copy && input_shape.Size() > 0) {
     // Choose a vector width that divides each row, so copies never cross row
     // boundaries. Flatten row/vector pairs so narrow rows share workgroups.
     const int64_t row_width = input_shape.SizeFromDimension(1);
@@ -163,7 +191,6 @@ Status Gather::ComputeInternal(ComputeContext& context) const {
   }
 
   bool is_int64 = p.input_tensor->DataType() == DataTypeImpl::GetType<int64_t>();
-  uint32_t axis = static_cast<uint32_t>(p.axis);
   GatherProgram program{axis, is_int64};
   program
       .AddInputs({{p.input_tensor, ProgramTensorMetadataDependency::TypeAndRank, ProgramInput::Flatten, (pack_as_bytes ? 4 : 1)},

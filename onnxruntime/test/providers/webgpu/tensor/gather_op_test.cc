@@ -194,6 +194,26 @@ void RunInt8GatherOnWebGpu(int opset, int64_t axis,
   test.Config(WebGpuOnlySessionOptions()).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
 }
 
+TEST(GatherOpTest, Gather_last_axis_webgpu) {
+  auto webgpu_ep = DefaultWebGpuExecutionProvider();
+  if (webgpu_ep == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+
+  OpTester test("Gather", 13);
+  test.AddAttribute<int64_t>("axis", 1);
+  test.AddInput<float>("data", {3, 5},
+                       {0, 1, 2, 3, 4,
+                        5, 6, 7, 8, 9,
+                        10, 11, 12, 13, 14});
+  test.AddInput<int32_t>("indices", {2, 3}, {2, -1, 0, 4, 1, -3});
+  test.AddOutput<float>("output", {3, 2, 3},
+                        {2, 4, 0, 4, 1, 2,
+                         7, 9, 5, 9, 6, 7,
+                         12, 14, 10, 14, 11, 12});
+  test.Config(WebGpuOnlySessionOptions()).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+}
+
 // 3x3 int8 table with the extremes and other negative values, so a byte read with the wrong
 // signedness or packed into the wrong lane changes the result.
 const std::vector<int8_t> kInt8Table = {-128, -1, 0,

@@ -24,6 +24,20 @@ class GatherRowsProgram final : public Program<GatherRowsProgram> {
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(GatherRowsProgram);
 };
 
+class GatherLastAxisProgram final : public Program<GatherLastAxisProgram> {
+ public:
+  GatherLastAxisProgram() : Program{"GatherLastAxis"} {}
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override;
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"output_size", ProgramUniformVariableDataType::Uint32},
+                                          {"axis_dim", ProgramUniformVariableDataType::Uint32},
+                                          {"indices_size", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(GatherLastAxisProgram);
+};
+
 class GatherProgram final : public Program<GatherProgram> {
  public:
   GatherProgram(const uint32_t axis, bool is_int64) : Program{"Gather"}, axis_{axis}, is_int64_{is_int64} {}
