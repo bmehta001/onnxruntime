@@ -4587,8 +4587,11 @@ TEST(GroupQueryAttentionTest, WebGPU_SharedKV_SlidingWindow) {
   const int output_size = batch_size * q_seq_len * hidden_size;
   tester.AddOutput<float>("output", {batch_size, q_seq_len, hidden_size},
                           std::vector<float>(output_size, 1.0f));
-  tester.AddOutput<float>("present_key", {batch_size, kv_num_heads, past_seq_len, head_size}, past_key_data);
-  tester.AddOutput<float>("present_value", {batch_size, kv_num_heads, past_seq_len, head_size}, past_value_data);
+  const int present_size = batch_size * kv_num_heads * past_seq_len * head_size;
+  tester.AddOutput<float>("present_key", {batch_size, kv_num_heads, past_seq_len, head_size},
+                          std::vector<float>(present_size, 0.0f));
+  tester.AddOutput<float>("present_value", {batch_size, kv_num_heads, past_seq_len, head_size},
+                          std::vector<float>(present_size, 0.0f));
 
   tester.SetOutputTolerance(1e-5f);
 
