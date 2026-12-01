@@ -2,6 +2,9 @@
 // Licensed under the MIT License.
 
 #include "core/providers/webgpu/math/cum_sum.h"
+
+#include <string>
+
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
 
@@ -60,6 +63,54 @@ Status CumSumProgram::GenerateShaderCode(ShaderHelper& shader) const {
   return Status::OK();
 }
 
+Status CumSumScanProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const ShaderVariableHelper& input = shader.AddInput("input", ShaderUsage::UseUniform);
+  const ShaderVariableHelper& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+
+  const auto position = [this](const char* scan_index) {
+    return reverse_ ? std::string{"uniforms.axis_size - 1u - "} + scan_index : std::string{scan_index};
+  };
+
+  shader.AdditionalImplementation() << "const scan_workgroup_size : u32 = " << workgroup_size_ << "u;\n"
+                                    << "var<workgroup> scan_buffer : array<output_value_t, " << workgroup_size_ << ">;\n";
+
+  // workgroup_idx is uniform across the workgroup, so this early return keeps the barriers below in uniform control flow.
+  shader.MainFunctionBody() << "if (workgroup_idx >= uniforms.num_lanes) { return; }\n"
+                            << "let outer = workgroup_idx / uniforms.inner_size;\n"
+                            << "let inner = workgroup_idx % uniforms.inner_size;\n"
+                            << "let lane_base = outer * uniforms.axis_size * uniforms.inner_size + inner;\n"
+                            << "var carry = output_value_t(0);\n"
+                            << "for (var chunk = 0u; chunk < uniforms.axis_size; chunk += scan_workgroup_size) {\n"
+                            << "  let k = chunk + local_idx;\n"
+                            << "  var value = output_value_t(0);\n";
+  if (exclusive_) {
+    shader.MainFunctionBody() << "  if (k > 0u && k <= uniforms.axis_size) {\n"
+                              << "    let source_k = k - 1u;\n";
+  } else {
+    shader.MainFunctionBody() << "  if (k < uniforms.axis_size) {\n"
+                              << "    let source_k = k;\n";
+  }
+  shader.MainFunctionBody() << "    value = " << input.GetByOffset("lane_base + (" + position("source_k") + ") * uniforms.inner_size") << ";\n"
+                            << "  }\n"
+                            << "  scan_buffer[local_idx] = value;\n"
+                            << "  workgroupBarrier();\n"
+                            << "  for (var offset = 1u; offset < scan_workgroup_size; offset = offset << 1u) {\n"
+                            << "    var addend = output_value_t(0);\n"
+                            << "    if (local_idx >= offset) { addend = scan_buffer[local_idx - offset]; }\n"
+                            << "    workgroupBarrier();\n"
+                            << "    scan_buffer[local_idx] = scan_buffer[local_idx] + addend;\n"
+                            << "    workgroupBarrier();\n"
+                            << "  }\n"
+                            << "  if (k < uniforms.axis_size) {\n"
+                            << "    " << output.SetByOffset("lane_base + (" + position("k") + ") * uniforms.inner_size", "carry + scan_buffer[local_idx]") << ";\n"
+                            << "  }\n"
+                            << "  carry = carry + scan_buffer[scan_workgroup_size - 1u];\n"
+                            << "  workgroupBarrier();\n"
+                            << "}\n";
+
+  return Status::OK();
+}
+
 Status CumSum::ComputeInternal(ComputeContext& context) const {
   const auto* input_tensor = context.Input(0);
   const TensorShape& input_shape = input_tensor->Shape();
@@ -84,6 +135,30 @@ Status CumSum::ComputeInternal(ComputeContext& context) const {
 
   if (output_size == 0) {
     return Status::OK();
+  }
+
+  const int64_t axis_size = input_shape[static_cast<size_t>(axis)];
+  // Short scans are cheaper with one invocation per output, which keeps full occupancy and coalesced access.
+  // Profiling showed the workgroup scan breaking even around 256 elements per scan.
+  constexpr int64_t kMaxPerElementAxisSize = 256;
+  if (axis_size > kMaxPerElementAxisSize) {
+    const int64_t inner_size = input_shape.SizeFromDimension(static_cast<size_t>(axis) + 1);
+    const int64_t num_lanes = output_size / axis_size;
+    constexpr uint32_t workgroup_size = 256;
+    const TensorShape flat_shape{output_size};
+    const bool exclusive = exclusive_ != 0;
+    const bool reverse = reverse_ != 0;
+    CumSumScanProgram program{workgroup_size, exclusive, reverse};
+    program
+        .CacheHint(workgroup_size, exclusive, reverse)
+        .AddInput({input_tensor, ProgramTensorMetadataDependency::TypeAndRank, flat_shape, 1})
+        .AddOutput({output_tensor, ProgramTensorMetadataDependency::TypeAndRank, flat_shape, 1})
+        .SetDispatchGroupSize(static_cast<uint32_t>(num_lanes))
+        .SetWorkgroupSize(workgroup_size)
+        .AddUniformVariables({{static_cast<uint32_t>(num_lanes)},
+                              {static_cast<uint32_t>(axis_size)},
+                              {static_cast<uint32_t>(inner_size)}});
+    return context.RunProgram(program);
   }
 
   CumSumProgram program{};

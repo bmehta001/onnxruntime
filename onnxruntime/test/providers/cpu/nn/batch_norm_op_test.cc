@@ -22,6 +22,40 @@ namespace test {
 using InputDataMap = unordered_map<string, vector<float>>;
 using InputShapesMap = unordered_map<string, vector<int64_t>>;
 
+TEST(BatchNormalizationTest, ParallelOutputRows) {
+  for (int64_t spatial : {1, 257}) {
+    const int64_t batches = spatial == 1 ? 37 : 5;
+    const int64_t channels = spatial == 1 ? 1031 : 67;
+    const std::vector<int64_t> shape{batches, channels, spatial};
+    std::vector<float> input(batches * channels * spatial);
+    std::vector<float> expected(input.size());
+    std::vector<float> scale(channels), bias(channels), mean(channels), variance(channels);
+    for (int64_t c = 0; c < channels; ++c) {
+      scale[c] = static_cast<float>(c % 5 - 2) * 0.25f;
+      bias[c] = static_cast<float>(c % 7) * 0.125f;
+      mean[c] = static_cast<float>(c % 3) * 0.5f;
+      variance[c] = static_cast<float>(c % 11 + 1) * 0.25f;
+    }
+    for (int64_t i = 0; i < batches * channels * spatial; ++i) {
+      const int64_t c = (i / spatial) % channels;
+      input[i] = static_cast<float>(i % 31 - 15) * 0.25f;
+      expected[i] = (input[i] - mean[c]) / std::sqrt(variance[c] + 1e-5f) * scale[c] + bias[c];
+    }
+    for (int threads : {1, 4}) {
+      OpTester test("BatchNormalization", 15);
+      test.AddInput<float>("X", shape, input);
+      test.AddInput<float>("scale", {channels}, scale);
+      test.AddInput<float>("B", {channels}, bias);
+      test.AddInput<float>("mean", {channels}, mean);
+      test.AddInput<float>("var", {channels}, variance);
+      test.AddOutput<float>("Y", shape, expected);
+      SessionOptions options;
+      options.intra_op_param.thread_pool_size = threads;
+      test.Config(options).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+    }
+  }
+}
+
 template <typename T>
 void TestBatchNorm(const unordered_map<string, vector<T>>& input_data_map,
                    const InputShapesMap& input_shapes_map,

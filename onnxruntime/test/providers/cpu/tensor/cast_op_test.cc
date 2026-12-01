@@ -56,6 +56,50 @@ enum Saturate { True,
                 False,
                 None };
 
+TEST(CastOpTest, ParallelNumericTail) {
+  constexpr int64_t count = 131075;
+  std::vector<float> input(count);
+  std::vector<int64_t> expected(count);
+  for (int64_t i = 0; i < count; ++i) {
+    input[i] = static_cast<float>(i % 4099 - 2049) * 0.25f;
+    expected[i] = static_cast<int64_t>(input[i]);
+  }
+  for (int threads : {1, 4}) {
+    OpTester test("Cast", 21);
+    test.AddAttribute<int64_t>("to", ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    test.AddInput<float>("input", {count}, input);
+    test.AddOutput<int64_t>("output", {count}, expected);
+    SessionOptions options;
+    options.intra_op_param.thread_pool_size = threads;
+    test.Config(options).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+}
+
+TEST(CastOpTest, ParallelBFloat16Tail) {
+  constexpr int64_t count = 131075;
+  std::vector<float> input(count);
+  std::vector<BFloat16> expected(count);
+  for (int64_t i = 0; i < count; ++i) {
+    input[i] = static_cast<float>(i % 4099 - 2049) * 0.0009765625f;
+    expected[i] = BFloat16(input[i]);
+  }
+  for (int threads : {1, 4}) {
+    OpTester test("Cast", 21);
+    test.AddAttribute<int64_t>("to", ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+    test.AddInput<float>("input", {count}, input);
+    test.AddOutput<BFloat16>("output", {count}, expected);
+    test.SetCustomOutputVerifier([expected](const std::vector<OrtValue>& fetches, const std::string&) {
+      ASSERT_EQ(fetches.size(), 1u);
+      EXPECT_EQ(std::memcmp(fetches[0].Get<Tensor>().Data<BFloat16>(), expected.data(),
+                            expected.size() * sizeof(BFloat16)),
+                0);
+    });
+    SessionOptions options;
+    options.intra_op_param.thread_pool_size = threads;
+    test.Config(options).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+}
+
 template <typename SrcType,
           typename DstType>
 void TestCastOp(gsl::span<const SrcType> input,

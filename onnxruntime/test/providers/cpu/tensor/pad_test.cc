@@ -9,6 +9,86 @@
 namespace onnxruntime {
 namespace test {
 
+TEST(PadOpTest, ParallelConstantCropAndPad) {
+  constexpr int64_t rows = 257;
+  constexpr int64_t width = 257;
+  std::vector<float> input(rows * width);
+  for (int64_t i = 0; i < rows * width; ++i) {
+    input[i] = static_cast<float>(i);
+  }
+  for (int threads : {1, 4}) {
+    for (const auto& pads : {std::vector<int64_t>{0, 3, 0, 7}, {0, -3, 0, 7}, {0, 5, 0, -7}, {0, -3, 0, -7}, {0, 0, 0, 0}, {3, 5, 7, 9}, {-3, -5, 7, 9}, {3, 5, -7, -9}}) {
+      const int64_t output_rows = rows + pads[0] + pads[2];
+      const int64_t output_width = width + pads[1] + pads[3];
+      std::vector<float> expected(output_rows * output_width, -1.5f);
+      for (int64_t i = 0; i < output_rows; ++i) {
+        const int64_t source_row = i - pads[0];
+        for (int64_t j = 0; j < output_width; ++j) {
+          const int64_t source = j - pads[1];
+          if (source_row >= std::max<int64_t>(0, -pads[0]) &&
+              source_row < rows + std::min<int64_t>(0, pads[2]) &&
+              source >= std::max<int64_t>(0, -pads[1]) &&
+              source < width + std::min<int64_t>(0, pads[3])) {
+            expected[i * output_width + j] = input[source_row * width + source];
+          }
+        }
+      }
+      OpTester test("Pad", 18);
+      test.AddInput<float>("data", {rows, width}, input);
+      test.AddInput<int64_t>("pads", {4}, pads);
+      test.AddInput<float>("value", {}, {-1.5f});
+      test.AddOutput<float>("output", {output_rows, output_width}, expected);
+      SessionOptions options;
+      options.intra_op_param.thread_pool_size = threads;
+      test.Config(options).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+    }
+  }
+}
+
+TEST(PadOpTest, ParallelConstantThreeAxes) {
+  const std::vector<int64_t> shape{9, 19, 257};
+  std::vector<float> input(9 * 19 * 257);
+  for (size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<float>(i);
+  }
+  for (const auto& pads : {std::vector<int64_t>{2, 3, 5, 4, 7, 9},
+                           {-2, 3, -5, 4, -7, 9},
+                           {2, -3, 5, -4, 7, -9}}) {
+    const std::vector<int64_t> output_shape{
+        shape[0] + pads[0] + pads[3], shape[1] + pads[1] + pads[4], shape[2] + pads[2] + pads[5]};
+    std::vector<float> expected(output_shape[0] * output_shape[1] * output_shape[2], -1.5f);
+    for (size_t i = 0; i < expected.size(); ++i) {
+      int64_t remaining = static_cast<int64_t>(i);
+      int64_t source = 0;
+      int64_t stride = 1;
+      bool copy = true;
+      for (size_t axis = shape.size(); axis-- > 0;) {
+        const int64_t coordinate = remaining % output_shape[axis] - pads[axis];
+        remaining /= output_shape[axis];
+        if (coordinate < 0 || coordinate >= shape[axis]) {
+          copy = false;
+          break;
+        }
+        source += coordinate * stride;
+        stride *= shape[axis];
+      }
+      if (copy) {
+        expected[i] = input[source];
+      }
+    }
+    for (int threads : {1, 4}) {
+      OpTester test("Pad", 18);
+      test.AddInput<float>("data", shape, input);
+      test.AddInput<int64_t>("pads", {6}, pads);
+      test.AddInput<float>("value", {}, {-1.5f});
+      test.AddOutput<float>("output", output_shape, expected);
+      SessionOptions options;
+      options.intra_op_param.thread_pool_size = threads;
+      test.Config(options).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+    }
+  }
+}
+
 template <typename T, int opset>
 static void RunOnnxOpsetTypedTest(
     const std::vector<int64_t>& input_dims,

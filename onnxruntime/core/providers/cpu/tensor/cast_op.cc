@@ -16,6 +16,7 @@
 #include "core/framework/element_type_lists.h"
 #include "core/framework/int2.h"
 #include "core/framework/op_kernel.h"
+#include "core/platform/threadpool.h"
 #include "core/providers/cpu/tensor/utils.h"
 #include "core/providers/op_kernel_type_control.h"
 #include "core/util/math_cpuonly.h"
@@ -503,16 +504,25 @@ struct ToInt2Converter<std::string, DstType,
 // generic tensor X -> Y
 template <typename SrcType, typename DstType, typename Enable = void>
 struct TensorCaster {
-  void Cast(const OpKernelContext&, const TensorShape& shape, const Tensor& in, Tensor& out) const {
+  void Cast(const OpKernelContext& ctx, const TensorShape& shape, const Tensor& in, Tensor& out) const {
     using SrcEigenCastType = typename EigenCastType<SrcType>::type;
     using DstEigenCastType = typename EigenCastType<DstType>::type;
 
     const std::ptrdiff_t shape_size = narrow<std::ptrdiff_t>(shape.Size());
-    const auto in_vector =
-        ConstEigenVectorMap<SrcEigenCastType>(reinterpret_cast<const SrcEigenCastType*>(in.Data<SrcType>()), shape_size);
-    auto out_vector =
-        EigenVectorMap<DstEigenCastType>(reinterpret_cast<DstEigenCastType*>(out.MutableData<DstType>()), shape_size);
-    out_vector = in_vector.template cast<DstEigenCastType>();
+    const auto* in_data = reinterpret_cast<const SrcEigenCastType*>(in.Data<SrcType>());
+    auto* out_data = reinterpret_cast<DstEigenCastType*>(out.MutableData<DstType>());
+    const auto cast = [in_data, out_data](ptrdiff_t first, ptrdiff_t last) {
+      ConstEigenVectorMap<SrcEigenCastType> in_vector(in_data + first, last - first);
+      EigenVectorMap<DstEigenCastType> out_vector(out_data + first, last - first);
+      out_vector = in_vector.template cast<DstEigenCastType>();
+    };
+    auto* thread_pool = ctx.GetOperatorThreadPool();
+    if (shape_size < 1024 || !concurrency::ThreadPool::ShouldParallelize(thread_pool)) {
+      cast(0, shape_size);
+    } else {
+      concurrency::ThreadPool::TryParallelFor(
+          thread_pool, shape_size, TensorOpCost{sizeof(SrcType), sizeof(DstType), 1.0}, cast);
+    }
   }
 };
 

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <cmath>
+
 #include "gtest/gtest.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
@@ -13,6 +15,51 @@
 using namespace std;
 namespace onnxruntime {
 namespace test {
+
+TEST(InstanceNormalizationOpTest, ParallelRows) {
+  constexpr int64_t batches = 2;
+  constexpr int64_t channels = 17;
+  for (int64_t width : {1, 1031}) {
+    std::vector<float> input(batches * channels * width);
+    std::vector<float> expected(input.size());
+    std::vector<float> scale(channels);
+    std::vector<float> bias(channels);
+    for (int64_t c = 0; c < channels; ++c) {
+      scale[c] = 0.25f * static_cast<float>(c + 1);
+      bias[c] = -0.125f * static_cast<float>(c);
+    }
+    for (int64_t row = 0; row < batches * channels; ++row) {
+      double sum = 0;
+      for (int64_t j = 0; j < width; ++j) {
+        const float value = row % 3 == 0 ? 2.0f : 2.0f + static_cast<float>(j % 7) * 0.125f;
+        input[row * width + j] = value;
+        sum += value;
+      }
+      const double mean = sum / width;
+      double squared = 0;
+      for (int64_t j = 0; j < width; ++j) {
+        const double delta = input[row * width + j] - mean;
+        squared += delta * delta;
+      }
+      for (int64_t j = 0; j < width; ++j) {
+        expected[row * width + j] = static_cast<float>(
+            (input[row * width + j] - mean) / std::sqrt(squared / width + 1e-5) * scale[row % channels] +
+            bias[row % channels]);
+      }
+    }
+    for (int threads : {1, 4}) {
+      OpTester test("InstanceNormalization", 22);
+      test.AddInput<float>("X", {batches, channels, width}, input);
+      test.AddInput<float>("scale", {channels}, scale);
+      test.AddInput<float>("bias", {channels}, bias);
+      test.AddOutput<float>("Y", {batches, channels, width}, expected);
+      test.SetOutputTolerance(2e-5f, 2e-5f);
+      SessionOptions options;
+      options.intra_op_param.thread_pool_size = threads;
+      test.Config(options).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+    }
+  }
+}
 
 template <typename T>
 class InstanceNormalizationOpTest : public ::testing::Test {

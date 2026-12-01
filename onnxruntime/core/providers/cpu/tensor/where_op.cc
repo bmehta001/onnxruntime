@@ -5,7 +5,7 @@
 
 #include <algorithm>
 #include <type_traits>
-
+#include "core/platform/threadpool.h"
 #include "core/providers/cpu/math/element_wise_ops.h"  // for broadcast utilities
 
 namespace onnxruntime {
@@ -63,219 +63,110 @@ WHERE_TYPED_KERNEL_WITH_TYPE_NAME(std::string, string)
 
 namespace {
 
-template <typename T, typename R>
-using EnableIfEigenScalar = typename std::enable_if<std::is_arithmetic<T>::value, R>::type;
-
-template <typename T, typename R>
-using EnableIfEigenNotScalar = typename std::enable_if<!std::is_arithmetic<T>::value, R>::type;
-
-template <typename T>
-ProcessBroadcastSpanFuncs CreateScalarBroadcastFuncs() {
-  return ProcessBroadcastSpanFuncs{
-      [](BroadcastHelper& per_iter_bh) {
-        bool target = (per_iter_bh.GetUserData() != nullptr);
-        bool condition = per_iter_bh.ScalarInput0<bool>();
-        auto value = per_iter_bh.EigenInput1<T>();
-        auto output = per_iter_bh.OutputEigen<T>();
-        if (condition == target) {
-          output = value;
-        } else {
-          output = EigenVectorMap<T>::PlainObject::Constant(value.size(), T{});
-        }
-      },
-      [](BroadcastHelper& per_iter_bh) {
-        bool target = (per_iter_bh.GetUserData() != nullptr);
-        auto condition = per_iter_bh.EigenInput0<bool>();
-        const T& value = per_iter_bh.ScalarInput1<T>();
-        auto output = per_iter_bh.OutputEigen<T>();
-        output = (condition.array() == target)
-                     .select(value, EigenVectorMap<T>::PlainObject::Constant(condition.size(), T{}));
-      },
-      [](BroadcastHelper& per_iter_bh) {
-        bool target = (per_iter_bh.GetUserData() != nullptr);
-        auto condition = per_iter_bh.EigenInput0<bool>();
-        auto value = per_iter_bh.EigenInput1<T>();
-        auto output = per_iter_bh.OutputEigen<T>();
-        output = (condition.array() == target)
-                     .select(value, EigenVectorMap<T>::PlainObject::Constant(condition.size(), T{}));
-      }};
-}
-
-template <typename T>
-ProcessBroadcastSpanFuncs CreateNonScalarBroadcastFuncs() {
-  return ProcessBroadcastSpanFuncs{
-      [](BroadcastHelper& per_iter_bh) {
-        bool target = (per_iter_bh.GetUserData() != nullptr);
-        bool condition = per_iter_bh.ScalarInput0<bool>();
-        auto value = per_iter_bh.SpanInput1<T>();
-        auto output = per_iter_bh.OutputSpan<T>();
-        if (condition == target) {
-          std::copy(value.begin(), value.end(), output.begin());
-        } else {
-          std::fill(output.begin(), output.end(), T{});
-        }
-      },
-      [](BroadcastHelper& per_iter_bh) {
-        bool target = (per_iter_bh.GetUserData() != nullptr);
-        auto condition = per_iter_bh.SpanInput0<bool>();
-        const T& value = per_iter_bh.ScalarInput1<T>();
-        auto output = per_iter_bh.OutputSpan<T>();
-        std::transform(condition.begin(), condition.end(), output.begin(),
-                       [target, &value](bool condition_element) {
-                         return condition_element == target ? value : T{};
-                       });
-      },
-      [](BroadcastHelper& per_iter_bh) {
-        bool target = (per_iter_bh.GetUserData() != nullptr);
-        auto condition = per_iter_bh.SpanInput0<bool>();
-        auto value = per_iter_bh.SpanInput1<T>();
-        auto output = per_iter_bh.OutputSpan<T>();
-        std::transform(condition.begin(), condition.end(), value.begin(), output.begin(),
-                       [target](bool condition_element, const T& value_element) {
-                         return condition_element == target ? value_element : T{};
-                       });
-      }};
-}
-
-template <typename T>
-EnableIfEigenScalar<T, ProcessBroadcastSpanFuncs> SelectBroadcastFuncs() {
-  // NOTE: Workaround a VS2017 bug by calling a separate function to create the broadcast funcs.
-  // If we create them directly here it doesn't bring in the definitions of the Eigen classes leading to
-  // a 'class has no constructors' error
-  return CreateScalarBroadcastFuncs<T>();
-}
-
-template <typename T>
-EnableIfEigenNotScalar<T, ProcessBroadcastSpanFuncs> SelectBroadcastFuncs() {
-  return CreateNonScalarBroadcastFuncs<T>();
-}
-
-template <typename T>
-void MergeScalarAndVector(EigenVectorMap<T> output, const T& scalar_value, ConstEigenVectorMap<T> vector_value) {
-  if (scalar_value != T{}) {
-    output = EigenVectorMap<T>::PlainObject::Constant(vector_value.size(), scalar_value);
+template <typename T, bool ScalarX, bool ScalarY>
+void SelectSpan(const bool* condition, const T* x, const T* y, T* output, size_t count) {
+  if constexpr (std::is_arithmetic_v<T>) {
+    ConstEigenVectorArrayMap<bool> c(condition, count);
+    EigenVectorArrayMap<T> result(output, count);
+    if constexpr (ScalarX && ScalarY) {
+      result = c.select(EigenVectorArrayMap<T>::PlainObject::Constant(count, *x), *y);
+    } else if constexpr (ScalarX) {
+      result = c.select(*x, ConstEigenVectorArrayMap<T>(y, count));
+    } else if constexpr (ScalarY) {
+      result = c.select(ConstEigenVectorArrayMap<T>(x, count), *y);
+    } else {
+      result = c.select(ConstEigenVectorArrayMap<T>(x, count), ConstEigenVectorArrayMap<T>(y, count));
+    }
   } else {
-    output = vector_value;
+    for (size_t i = 0; i < count; ++i) {
+      output[i] = condition[i] ? x[ScalarX ? 0 : i] : y[ScalarY ? 0 : i];
+    }
   }
-};
-
-template <typename T>
-EnableIfEigenScalar<T, ProcessBroadcastSpanFuncs> MergeBroadcastFuncs() {
-  return ProcessBroadcastSpanFuncs{
-      [](BroadcastHelper& per_iter_bh) {
-        MergeScalarAndVector(per_iter_bh.OutputEigen<T>(),
-                             per_iter_bh.ScalarInput0<T>(),  // X selection
-                             per_iter_bh.EigenInput1<T>());  // Y selection
-      },
-      [](BroadcastHelper& per_iter_bh) {
-        MergeScalarAndVector(per_iter_bh.OutputEigen<T>(),
-                             per_iter_bh.ScalarInput1<T>(),  // Y selection
-                             per_iter_bh.EigenInput0<T>());  // X selection
-      },
-      [](BroadcastHelper& per_iter_bh) {
-        auto X_selection = per_iter_bh.EigenInput0<T>();
-        auto Y_selection = per_iter_bh.EigenInput1<T>();
-        per_iter_bh.OutputEigen<T>() = X_selection.binaryExpr(Y_selection,
-                                                              [](T x, T y) -> T {
-                                                                return x != T{} ? x : y;
-                                                              });
-      }};
 }
 
 template <typename T>
-void MergeScalarAndVector(gsl::span<T> output, const T& scalar_value, gsl::span<const T> vector_value) {
-  if (!scalar_value.empty()) {
-    std::fill(output.begin(), output.end(), scalar_value);
+void SelectSpan(const bool* condition, const T* x, const T* y, T* output, size_t count,
+                bool scalar_condition, bool scalar_x, bool scalar_y) {
+  if (scalar_condition) {
+    const T* selected = *condition ? x : y;
+    if (*condition ? scalar_x : scalar_y) {
+      std::fill_n(output, count, *selected);
+    } else {
+      std::copy_n(selected, count, output);
+    }
+  } else if (scalar_x) {
+    if (scalar_y) {
+      SelectSpan<T, true, true>(condition, x, y, output, count);
+    } else {
+      SelectSpan<T, true, false>(condition, x, y, output, count);
+    }
+  } else if (scalar_y) {
+    SelectSpan<T, false, true>(condition, x, y, output, count);
   } else {
-    std::copy(vector_value.begin(), vector_value.end(), output.begin());
+    SelectSpan<T, false, false>(condition, x, y, output, count);
   }
-};
-
-template <typename T>
-EnableIfEigenNotScalar<T, ProcessBroadcastSpanFuncs> MergeBroadcastFuncs() {
-  return ProcessBroadcastSpanFuncs{
-      [](BroadcastHelper& per_iter_bh) {
-        MergeScalarAndVector(per_iter_bh.OutputSpan<T>(),
-                             per_iter_bh.ScalarInput0<T>(),  // X selection
-                             per_iter_bh.SpanInput1<T>());   // Y selection
-      },
-      [](BroadcastHelper& per_iter_bh) {
-        MergeScalarAndVector(per_iter_bh.OutputSpan<T>(),
-                             per_iter_bh.ScalarInput1<T>(),  // Y selection
-                             per_iter_bh.SpanInput0<T>());   // X selection
-      },
-      [](BroadcastHelper& per_iter_bh) {
-        auto X_selection = per_iter_bh.SpanInput0<T>();
-        auto Y_selection = per_iter_bh.SpanInput1<T>();
-        auto output = per_iter_bh.OutputSpan<T>();
-        std::transform(X_selection.begin(), X_selection.end(), Y_selection.begin(), output.begin(),
-                       [](const T& x, const T& y) { return !x.empty() ? x : y; });
-      }};
-}
-
-// function pointer to create typed tensor from type agnostic code whilst avoiding the overhead of std::function
-using AllocTensorFunc = std::unique_ptr<Tensor> (*)(const TensorAllocator& allocator, const TensorShape& shape);
-
-static std::unique_ptr<Tensor> UntypedSelect(OpKernelContext& context, bool target,
-                                             const TensorAllocator& allocator, AllocTensorFunc allocate_tensor,
-                                             const ProcessBroadcastSpanFuncs& functors) {
-  const auto& condition = *context.Input<Tensor>(0);
-  // select the X input (input 1) for 'true', and Y input (input 2) for 'false'
-  const auto& values = *context.Input<Tensor>(target ? 1 : 2);
-
-  InputBroadcaster input_broadcaster(condition, values);
-
-  std::unique_ptr<Tensor> selection_tensor = allocate_tensor(allocator, input_broadcaster.GetOutputShape());
-  OutputBroadcaster output_broadcaster(input_broadcaster.GetSpanSize(), *selection_tensor);
-
-  // store value of 'target' directly in void* for user_data so it's accessible in the state-less functors
-  BroadcastHelper broadcast_helper(input_broadcaster, output_broadcaster, reinterpret_cast<void*>(target));
-
-  BroadcastLooper(broadcast_helper, functors);
-
-  return selection_tensor;
-}
-
-static void UntypedMerge(OpKernelContext& context,
-                         const Tensor& X_selection_tensor, const Tensor& Y_selection_tensor,
-                         const ProcessBroadcastSpanFuncs& functors) {
-  InputBroadcaster merge_broadcaster{X_selection_tensor, Y_selection_tensor};
-  Tensor& output = *context.Output(0, merge_broadcaster.GetOutputShape());
-
-  OutputBroadcaster output_broadcaster{merge_broadcaster.GetSpanSize(), output};
-  BroadcastHelper broadcast_helper(merge_broadcaster, output_broadcaster);
-
-  BroadcastLooper(broadcast_helper, functors);
 }
 }  // namespace
 
 template <typename T>
 Status Where<T>::Compute(OpKernelContext* context) const {
-  // we use a func pointer to save the overhead of std::function, so we can't capture tensor_allocator here
-  const auto typed_tensor_allocation = [](const TensorAllocator& allocator,
-                                          const TensorShape& shape) {
-    return allocator.Allocate<T>(shape);
+  const auto& condition = *context->Input<Tensor>(0);
+  const auto& x = *context->Input<Tensor>(1);
+  const auto& y = *context->Input<Tensor>(2);
+  const Broadcaster xy(x.Shape().GetDims(), y.Shape().GetDims());
+  const Broadcaster combined(condition.Shape().GetDims(), xy.output_shape_);
+  auto& output = *context->Output(0, TensorShape(combined.output_shape_));
+  const ptrdiff_t count = narrow<ptrdiff_t>(output.Shape().Size());
+  if (count == 0) {
+    return Status::OK();
+  }
+
+  const auto* conditions = condition.Data<bool>();
+  const auto* x_data = x.Data<T>();
+  const auto* y_data = y.Data<T>();
+  auto* output_data = output.MutableData<T>();
+  const auto& c_iter = combined.iterator1_;
+  const auto compute = [&](const BroadcastIterator& x_iter, const BroadcastIterator& y_iter) {
+    const bool scalar_condition = c_iter.GetDeltasFront() == 0;
+    const bool scalar_x = x_iter.GetDeltasFront() == 0;
+    const bool scalar_y = y_iter.GetDeltasFront() == 0;
+    const size_t span_size = static_cast<size_t>(
+        std::min({c_iter.GetCountsFront(), x_iter.GetCountsFront(), y_iter.GetCountsFront()}));
+    const auto select = [&](ptrdiff_t first, ptrdiff_t last) {
+      auto c = c_iter;
+      auto a = x_iter;
+      auto b = y_iter;
+      c.AdvanceBy(first);
+      a.AdvanceBy(first);
+      b.AdvanceBy(first);
+      size_t offset = static_cast<size_t>(first);
+      while (offset < static_cast<size_t>(last)) {
+        // A worker can start inside a contiguous broadcast span.
+        const size_t length = std::min(static_cast<size_t>(last) - offset, span_size - offset % span_size);
+        SelectSpan(conditions + c.Current(), x_data + a.Current(), y_data + b.Current(),
+                   output_data + offset, length, scalar_condition, scalar_x, scalar_y);
+        c.AdvanceBy(length);
+        a.AdvanceBy(length);
+        b.AdvanceBy(length);
+        offset += length;
+      }
+    };
+    auto* thread_pool = context->GetOperatorThreadPool();
+    // String assignment can allocate, so keep it on the calling thread.
+    if (!std::is_arithmetic_v<T> || count < 1024 || !concurrency::ThreadPool::ShouldParallelize(thread_pool)) {
+      select(0, count);
+    } else {
+      concurrency::ThreadPool::TryParallelFor(
+          thread_pool, count, TensorOpCost{sizeof(bool) + 2.0 * sizeof(T), sizeof(T), 1.0}, select);
+    }
   };
-
-  TensorAllocator tensor_allocator{*context};
-  ProcessBroadcastSpanFuncs funcs = SelectBroadcastFuncs<T>();
-
-  // The current implementation is limited to broadcasting over two tensors at once.
-  // So, we first broadcast over condition and X to select the values from X:
-  //   X_selection = condition ? X : default value
-  // Similarly, we broadcast over condition and Y to select the values from Y:
-  //   Y_selection = !condition ? Y : default value
-  //
-  // These selections are handled within UntypedSelect.
-  //
-  // Finally, we broadcast over and merge X_selection and Y_selection:
-  //   output = (X_selection != default value) ? X_selection : Y_selection
-  //
-  // The merging is handled within UntypedMerge.
-  auto X_selection_tensor = UntypedSelect(*context, true, tensor_allocator, typed_tensor_allocation, funcs);
-  auto Y_selection_tensor = UntypedSelect(*context, false, tensor_allocator, typed_tensor_allocation, funcs);
-
-  UntypedMerge(*context, *X_selection_tensor, *Y_selection_tensor, MergeBroadcastFuncs<T>());
+  if (xy.output_shape_ == combined.output_shape_) {
+    compute(xy.iterator1_, xy.iterator2_);
+  } else {
+    const Broadcaster x_broadcast(x.Shape().GetDims(), combined.output_shape_);
+    const Broadcaster y_broadcast(y.Shape().GetDims(), combined.output_shape_);
+    compute(x_broadcast.iterator1_, y_broadcast.iterator1_);
+  }
 
   return Status::OK();
 }

@@ -4,6 +4,7 @@
 #include "core/providers/cpu/tensor/pad.h"
 
 #include "core/framework/op_kernel_type_control_utils.h"
+#include "core/platform/threadpool.h"
 #include "core/providers/common.h"
 #include "core/providers/cpu/tensor/utils.h"
 #include "core/providers/op_kernel_type_control.h"
@@ -511,6 +512,58 @@ static Status PadImpl(OpKernelContext* ctx,
     }
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
                            "Pad: invalid mode: ", static_cast<int>(mode), " with zero effective input extent");
+  }
+
+  bool only_inner_axis = mode == Mode::Constant;
+  for (size_t i = 0; i < inner_axis && only_inner_axis; ++i) {
+    only_inner_axis = reshaped_pad[i] == 0 && reshaped_pad[i + new_dims_count] == 0 &&
+                      reshaped_slice[i] == 0 && reshaped_slice[i + new_dims_count] == 0;
+  }
+  const bool parallel_constant = mode == Mode::Constant && total_output_elems >= 32768 &&
+                                 reshaped_output_dims[inner_axis] >= 64 &&
+                                 concurrency::ThreadPool::ShouldParallelize(ctx->GetOperatorThreadPool());
+  if (only_inner_axis || parallel_constant) {
+    const int64_t input_width = reshaped_input_dims[inner_axis];
+    const int64_t output_width = reshaped_output_dims[inner_axis];
+    const int64_t retained_width = effective_input_extents[inner_axis];
+    const int64_t left = reshaped_pad[inner_axis];
+    const int64_t right = reshaped_pad[inner_axis + new_dims_count];
+    const int64_t start = input_starts[inner_axis];
+    const auto* input_data = reinterpret_cast<const T*>(input_tensor.DataRaw());
+    const ptrdiff_t rows = narrow<ptrdiff_t>(output_shape.Size() / output_width);
+    const TensorPitches input_pitches(reshaped_input_dims);
+    concurrency::ThreadPool::TryParallelFor(
+        ctx->GetOperatorThreadPool(), rows,
+        TensorOpCost{static_cast<double>(retained_width) * sizeof(T),
+                     static_cast<double>(output_width) * sizeof(T), 0.0},
+        [&](ptrdiff_t first, ptrdiff_t last) {
+          for (ptrdiff_t row = first; row < last; ++row) {
+            auto* destination = output + row * output_width;
+            int64_t source_offset = only_inner_axis ? row * input_width + start : start;
+            bool copy = true;
+            if (!only_inner_axis) {
+              int64_t remaining = row;
+              source_offset = start;
+              for (size_t axis = inner_axis; axis-- > 0;) {
+                const int64_t coordinate = remaining % reshaped_output_dims[axis] - reshaped_pad[axis];
+                remaining /= reshaped_output_dims[axis];
+                if (coordinate < 0 || coordinate >= effective_input_extents[axis]) {
+                  copy = false;
+                  break;
+                }
+                source_offset += (coordinate + input_starts[axis]) * input_pitches[axis];
+              }
+            }
+            if (!copy) {
+              std::fill_n(destination, output_width, value);
+              continue;
+            }
+            std::fill_n(destination, left, value);
+            std::copy_n(input_data + source_offset, retained_width, destination + left);
+            std::fill_n(destination + left + retained_width, right, value);
+          }
+        });
+    return Status::OK();
   }
 
   // Special case for Reflect mode: ensure all extents >= 2 after slicing

@@ -3,6 +3,10 @@
 
 #include "gtest/gtest.h"
 
+#include <cstring>
+#include <limits>
+#include <memory>
+
 #include <gsl/gsl>
 
 #include "test/providers/provider_test_utils.h"
@@ -128,6 +132,105 @@ TEST(WhereOpTest, BasicString) {
   test.AddOutput<std::string>("output", {2}, {Y[0], X[1]});
 
   test.Run();
+}
+
+TEST(WhereOpTest, PreserveSelectedBits) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  for (int version : {9, 16}) {
+    OpTester test{kOpName, version};
+    test.AddInput<bool>("condition", {6}, {true, false, true, false, true, false});
+    test.AddInput<float>("X", {6}, {-0.0f, nan, nan, 7.0f, 0.0f, nan});
+    test.AddInput<float>("Y", {6}, {nan, -0.0f, 3.0f, nan, nan, 0.0f});
+    const std::vector<float> expected{-0.0f, -0.0f, nan, nan, 0.0f, 0.0f};
+    test.AddOutput<float>("output", {6}, expected);
+    test.SetCustomOutputVerifier([expected](const std::vector<OrtValue>& fetches, const std::string&) {
+      ASSERT_EQ(fetches.size(), 1u);
+      EXPECT_EQ(std::memcmp(fetches[0].Get<Tensor>().Data<float>(), expected.data(),
+                            expected.size() * sizeof(float)),
+                0);
+    });
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+}
+
+TEST(WhereOpTest, ParallelBroadcastSpans) {
+  constexpr int64_t rows = 67;
+  constexpr int64_t width = 1031;
+  std::vector<float> x(width);
+  std::vector<float> y(rows);
+  for (int64_t j = 0; j < width; ++j) {
+    x[j] = static_cast<float>(j);
+  }
+  for (int64_t i = 0; i < rows; ++i) {
+    y[i] = -static_cast<float>(i);
+  }
+  for (int threads : {1, 4}) {
+    for (bool scalar_condition : {false, true}) {
+      for (bool scalar_x : {false, true}) {
+        for (bool scalar_y : {false, true}) {
+          SCOPED_TRACE(MakeString(threads, " ", scalar_condition, " ", scalar_x, " ", scalar_y));
+          // A full-size condition also fixes the output shape when X or Y is scalar.
+          const std::vector<int64_t> c_shape = scalar_condition ? std::vector<int64_t>{rows, 1}
+                                                                : std::vector<int64_t>{rows, width};
+          const size_t condition_size = scalar_condition ? rows : rows * width;
+          auto condition = std::make_unique<bool[]>(condition_size);
+          for (size_t i = 0; i < condition_size; ++i) {
+            condition[i] = i % 3 != 0;
+          }
+          const bool single_column = scalar_condition && scalar_x;
+          const int64_t output_width = single_column ? 1 : width;
+          std::vector<float> expected(rows * output_width);
+          for (int64_t i = 0; i < rows; ++i) {
+            for (int64_t j = 0; j < output_width; ++j) {
+              expected[i * output_width + j] = condition[scalar_condition ? i : i * width + j]
+                                                   ? x[scalar_x ? 0 : j]
+                                                   : y[scalar_y ? 0 : i];
+            }
+          }
+          OpTester test{kOpName, 16};
+          test.AddInput<bool>("condition", c_shape, condition.get(), condition_size);
+          test.AddInput<float>("X", scalar_x ? std::vector<int64_t>{} : std::vector<int64_t>{1, width},
+                               scalar_x ? std::vector<float>{x[0]} : x);
+          test.AddInput<float>("Y", scalar_y ? std::vector<int64_t>{} : std::vector<int64_t>{rows, 1},
+                               scalar_y ? std::vector<float>{y[0]} : y);
+          test.AddOutput<float>("output", {rows, output_width}, expected);
+          SessionOptions options;
+          options.intra_op_param.thread_pool_size = threads;
+          test.Config(options).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+        }
+      }
+    }
+  }
+}
+
+TEST(WhereOpTest, BroadcastPreservesSelectedBits) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  OpTester test{kOpName, 16};
+  test.AddInput<bool>("condition", {2, 1}, {true, false});
+  test.AddInput<float>("X", {1, 3}, {-0.0f, nan, 0.0f});
+  test.AddInput<float>("Y", {}, {-0.0f});
+  const std::vector<float> expected{-0.0f, nan, 0.0f, -0.0f, -0.0f, -0.0f};
+  test.AddOutput<float>("output", {2, 3}, expected);
+  test.SetCustomOutputVerifier([expected](const std::vector<OrtValue>& fetches, const std::string&) {
+    ASSERT_EQ(fetches.size(), 1u);
+    EXPECT_EQ(std::memcmp(fetches[0].Get<Tensor>().Data<float>(), expected.data(),
+                          expected.size() * sizeof(float)),
+              0);
+  });
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+}
+
+TEST(WhereOpTest, ScalarConditionAndEmptyString) {
+  for (bool condition : {false, true}) {
+    OpTester test{kOpName, 16};
+    test.AddInput<bool>("condition", {}, {condition});
+    test.AddInput<std::string>("X", {1, 3}, {"", "x", ""});
+    test.AddInput<std::string>("Y", {2, 1}, {"y", ""});
+    test.AddOutput<std::string>("output", {2, 3},
+                                condition ? std::vector<std::string>{"", "x", "", "", "x", ""}
+                                          : std::vector<std::string>{"y", "y", "y", "", "", ""});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
 }
 
 TEST(WhereOpTest, Broadcast) {

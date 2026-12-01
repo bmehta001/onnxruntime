@@ -26,6 +26,7 @@
 #include "core/util/math_cpuonly.h"
 #include "core/providers/cpu/nn/batch_norm_helper.h"
 #include "core/common/safeint.h"
+#include "core/platform/threadpool.h"
 
 namespace onnxruntime {
 
@@ -206,12 +207,39 @@ class BatchNorm : public OpKernel {
                            use_spatial_map ? N * C : N);
 
     if (use_spatial_map) {
-      for (size_t nc = 0; nc < N * C; ++nc) {
-        Y_arr.col(nc) = X_arr.col(nc) * new_scale(nc % C) + new_bias(nc % C);
+      const auto normalize = [&](ptrdiff_t first, ptrdiff_t last) {
+        for (ptrdiff_t nc = first; nc < last; ++nc) {
+          Y_arr.col(nc) = X_arr.col(nc) * new_scale(nc % C) + new_bias(nc % C);
+        }
+      };
+      auto* thread_pool = p_op_kernel_context->GetOperatorThreadPool();
+      const ptrdiff_t columns = narrow<ptrdiff_t>(N * C);
+      if (columns <= 1 || !concurrency::ThreadPool::ShouldParallelize(thread_pool)) {
+        normalize(0, columns);
+      } else {
+        concurrency::ThreadPool::TryParallelFor(
+            thread_pool, columns,
+            TensorOpCost{static_cast<double>(sample_size) * sizeof(T),
+                         static_cast<double>(sample_size) * sizeof(T), 2.0 * static_cast<double>(sample_size)},
+            normalize);
       }
     } else {
-      for (size_t n = 0; n < N; ++n) {
-        Y_arr.col(n) = X_arr.col(n) * new_scale.col(0) + new_bias.col(0);
+      const auto normalize = [&](ptrdiff_t first, ptrdiff_t last) {
+        for (ptrdiff_t n = first; n < last; ++n) {
+          Y_arr.col(n) = X_arr.col(n) * new_scale.col(0) + new_bias.col(0);
+        }
+      };
+      auto* thread_pool = p_op_kernel_context->GetOperatorThreadPool();
+      const ptrdiff_t columns = narrow<ptrdiff_t>(N);
+      if (columns <= 1 || !concurrency::ThreadPool::ShouldParallelize(thread_pool)) {
+        normalize(0, columns);
+      } else {
+        concurrency::ThreadPool::TryParallelFor(
+            thread_pool, columns,
+            TensorOpCost{static_cast<double>(sample_size_incl_all_channels) * sizeof(T),
+                         static_cast<double>(sample_size_incl_all_channels) * sizeof(T),
+                         2.0 * static_cast<double>(sample_size_incl_all_channels)},
+            normalize);
       }
     }
     return Status::OK();

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <type_traits>
+
 #include "gtest/gtest.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
@@ -65,6 +67,117 @@ void RunCudaInt64Test(int64_t outer, int64_t width, int64_t inner) {
 }
 
 }  // namespace
+
+template <typename T>
+void TestParallelIndependentScans() {
+  for (const auto& shape : {std::vector<int64_t>{37, 1, 1}, {37, 1031, 1}, {3, 17, 1031}, {1, 17, 1031}}) {
+    const int64_t outer = shape[0];
+    const int64_t width = shape[1];
+    const int64_t inner = shape[2];
+    std::vector<T> input(outer * width * inner);
+    for (size_t i = 0; i < input.size(); ++i) {
+      if constexpr (std::is_floating_point_v<T>) {
+        const T values[]{T(1e20), T(1), T(-1e20), T(3)};
+        input[i] = values[i % 4];
+      } else {
+        input[i] = static_cast<T>(static_cast<int>(i % 7) - 3);
+      }
+    }
+    for (int threads : {1, 4}) {
+      for (bool exclusive : {false, true}) {
+        for (bool reverse : {false, true}) {
+          SCOPED_TRACE(MakeString(TensorShape(shape), " ", threads, " ", exclusive, " ", reverse));
+          std::vector<T> expected(input.size());
+          for (int64_t o = 0; o < outer; ++o) {
+            for (int64_t j = 0; j < inner; ++j) {
+              T sum = 0;
+              for (int64_t k = 0; k < width; ++k) {
+                const int64_t index = (o * width + (reverse ? width - 1 - k : k)) * inner + j;
+                if (exclusive) {
+                  expected[index] = sum;
+                }
+                sum += input[index];
+                if (!exclusive) {
+                  expected[index] = sum;
+                }
+              }
+            }
+          }
+          OpTester test("CumSum", 14);
+          test.AddAttribute<int64_t>("exclusive", exclusive);
+          test.AddAttribute<int64_t>("reverse", reverse);
+          test.AddInput<T>("x", shape, input);
+          test.AddInput<int64_t>("axis", {}, {-2});
+          test.AddOutput<T>("y", shape, expected);
+          test.SetOutputTolerance(0.0f, 0.0f);
+          SessionOptions options;
+          options.intra_op_param.thread_pool_size = threads;
+          test.Config(options).ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+        }
+      }
+    }
+  }
+}
+
+TEST(CumSumTest, ParallelIndependentScans) {
+  TestParallelIndependentScans<float>();
+  TestParallelIndependentScans<double>();
+  TestParallelIndependentScans<int32_t>();
+  TestParallelIndependentScans<int64_t>();
+}
+
+// Long axes use the WebGPU workgroup scan; cover chunk carries, inner strides, and more lanes than one dispatch
+// dimension allows.
+template <typename T>
+void TestWebGpuLongAxisScans() {
+  for (const auto& shape : {std::vector<int64_t>{1, 257, 1}, {2, 1000, 1}, {3, 300, 5}, {65600, 257, 1}}) {
+    const int64_t outer = shape[0];
+    const int64_t width = shape[1];
+    const int64_t inner = shape[2];
+    std::vector<T> input(outer * width * inner);
+    for (size_t i = 0; i < input.size(); ++i) {
+      input[i] = static_cast<T>(static_cast<int>(i % 7) - 3);
+    }
+    for (bool exclusive : {false, true}) {
+      for (bool reverse : {false, true}) {
+        SCOPED_TRACE(MakeString(TensorShape(shape), " ", exclusive, " ", reverse));
+        auto provider = DefaultWebGpuExecutionProvider();
+        if (!provider) {
+          GTEST_SKIP() << "WebGPU execution provider is not available.";
+        }
+        std::vector<T> expected(input.size());
+        for (int64_t o = 0; o < outer; ++o) {
+          for (int64_t j = 0; j < inner; ++j) {
+            T sum = 0;
+            for (int64_t k = 0; k < width; ++k) {
+              const int64_t index = (o * width + (reverse ? width - 1 - k : k)) * inner + j;
+              if (exclusive) {
+                expected[index] = sum;
+              }
+              sum += input[index];
+              if (!exclusive) {
+                expected[index] = sum;
+              }
+            }
+          }
+        }
+        OpTester test("CumSum", 14);
+        test.AddAttribute<int64_t>("exclusive", exclusive);
+        test.AddAttribute<int64_t>("reverse", reverse);
+        test.AddInput<T>("x", shape, input);
+        test.AddInput<int64_t>("axis", {}, {1});
+        test.AddOutput<T>("y", shape, expected);
+        test.SetOutputTolerance(0.0f, 0.0f);
+        test.ConfigEp(std::move(provider)).RunWithConfig();
+      }
+    }
+  }
+}
+
+TEST(CumSumTest, WebGpuLongAxisScans) {
+  TestWebGpuLongAxisScans<float>();
+  TestWebGpuLongAxisScans<int32_t>();
+}
 
 TEST(CumSumTest, _1DTest) {
   OpTester test("CumSum", 11, onnxruntime::kOnnxDomain);

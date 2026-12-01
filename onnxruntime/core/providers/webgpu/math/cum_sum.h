@@ -21,6 +21,25 @@ class CumSumProgram final : public Program<CumSumProgram> {
                                           {"reverse", ProgramUniformVariableDataType::Uint32});
 };
 
+// Scans each [outer, axis, inner] lane with one workgroup, carrying the running total across chunks so the
+// work is linear in the axis length instead of quadratic.
+class CumSumScanProgram final : public Program<CumSumScanProgram> {
+ public:
+  CumSumScanProgram(uint32_t workgroup_size, bool exclusive, bool reverse)
+      : Program{"CumSumScan"}, workgroup_size_{workgroup_size}, exclusive_{exclusive}, reverse_{reverse} {}
+
+  Status GenerateShaderCode(ShaderHelper& sh) const override;
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"num_lanes", ProgramUniformVariableDataType::Uint32},
+                                          {"axis_size", ProgramUniformVariableDataType::Uint32},
+                                          {"inner_size", ProgramUniformVariableDataType::Uint32});
+
+ private:
+  uint32_t workgroup_size_;
+  bool exclusive_;
+  bool reverse_;
+};
+
 class CumSum final : public WebGpuKernel {
  public:
   CumSum(const OpKernelInfo& info) : WebGpuKernel(info) {
