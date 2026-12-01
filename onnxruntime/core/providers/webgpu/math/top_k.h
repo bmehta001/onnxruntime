@@ -10,6 +10,20 @@
 namespace onnxruntime {
 namespace webgpu {
 
+class TopKOneProgram final : public Program<TopKOneProgram> {
+ public:
+  TopKOneProgram(bool largest, bool is_fp16)
+      : Program{"TopKOne"}, largest_{largest}, is_fp16_{is_fp16} {}
+
+  Status GenerateShaderCode(ShaderHelper& sh) const override;
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"cols", ProgramUniformVariableDataType::Int32});
+
+ private:
+  bool largest_;
+  bool is_fp16_;
+};
+
 class TopKProgram final : public Program<TopKProgram> {
  public:
   TopKProgram(uint32_t wg, uint32_t shared_size, bool largest, bool is_fp16)

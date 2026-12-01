@@ -57,6 +57,57 @@ ONNX_OPERATOR_KERNEL_EX(
         .InputMemoryType(OrtMemTypeCPU, 1),
     TopK);
 
+Status TopKOneProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const auto& input =
+      shader.AddInput("x", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+  const auto& values = shader.AddOutput("values", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const auto& indices = shader.AddOutput("indices", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+
+  const std::string max_float = is_fp16_ ? "65504.0h" : "3.4028234663852886e+38f";
+  const std::string pad_value = largest_ ? ("-" + max_float) : max_float;
+  const std::string better_value =
+      largest_ ? "candidate_value > best_values[local_idx]" : "candidate_value < best_values[local_idx]";
+  const std::string best_value_comparison = largest_ ? "candidate > best_value" : "candidate < best_value";
+
+  shader.AdditionalImplementation()
+      << "var<workgroup> best_values: array<x_element_t, 256>;\n"
+      << "var<workgroup> best_indices: array<i32, 256>;\n";
+
+  shader.MainFunctionBody()
+      << "let row = workgroup_idx;\n"
+      << "let cols = uniforms.cols;\n"
+      << "var best_value = x_element_t(" << pad_value << ");\n"
+      << "var best_index = -1;\n"
+      << "for (var idx = local_idx; idx < u32(cols); idx += 256u) {\n"
+      << "  let candidate = x_element_t(" << input.GetByOffset("row * u32(cols) + idx") << ");\n"
+      << "  if (best_index < 0 || " << best_value_comparison
+      << " || (candidate == best_value && i32(idx) < best_index)) {\n"
+      << "    best_value = candidate;\n"
+      << "    best_index = i32(idx);\n"
+      << "  }\n"
+      << "}\n"
+      << "best_values[local_idx] = best_value;\n"
+      << "best_indices[local_idx] = best_index;\n"
+      << "workgroupBarrier();\n"
+      << "for (var stride = 128u; stride > 0u; stride >>= 1u) {\n"
+      << "  if (local_idx < stride) {\n"
+      << "    let candidate_value = best_values[local_idx + stride];\n"
+      << "    let candidate_index = best_indices[local_idx + stride];\n"
+      << "    if (candidate_index >= 0 && (best_indices[local_idx] < 0 || " << better_value
+      << " || (candidate_value == best_values[local_idx] && candidate_index < best_indices[local_idx]))) {\n"
+      << "      best_values[local_idx] = candidate_value;\n"
+      << "      best_indices[local_idx] = candidate_index;\n"
+      << "    }\n"
+      << "  }\n"
+      << "  workgroupBarrier();\n"
+      << "}\n"
+      << "if (local_idx == 0u) {\n"
+      << "  " << values.SetByOffset("row", "best_values[0]") << "\n"
+      << "  " << indices.SetByOffset("row", "best_indices[0]") << "\n"
+      << "}\n";
+  return Status::OK();
+}
+
 Status TopKProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& input = shader.AddInput("x", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
   shader.AddOutput("values", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
@@ -325,7 +376,18 @@ Status TopK::ComputeInternal(ComputeContext& context) const {
   Tensor* sort_values_out = is_transpose_required ? &transposed_values : values_output;
   Tensor* sort_indices_out = is_transpose_required ? &transposed_indices : indices_output;
 
-  if (padded <= 2048) {
+  if (k == 1) {
+    TopKOneProgram program{largest, is_fp16};
+    program
+        .AddInputs({{effective_input, ProgramTensorMetadataDependency::TypeAndRank}})
+        .AddOutputs({{sort_values_out, ProgramTensorMetadataDependency::TypeAndRank}})
+        .AddOutputs({{sort_indices_out, ProgramTensorMetadataDependency::TypeAndRank}})
+        .CacheHint(largest ? "largest" : "smallest", is_fp16 ? "fp16" : "fp32")
+        .SetWorkgroupSize(256)
+        .SetDispatchGroupSize(static_cast<uint32_t>(rows))
+        .AddUniformVariable({static_cast<int32_t>(cols)});
+    ORT_RETURN_IF_ERROR(context.RunProgram(program));
+  } else if (padded <= 2048) {
     // Small path: single-dispatch shared-memory bitonic sort
     uint32_t wg_size = std::min(padded, 256u);
     TopKProgram program{wg_size, padded, largest, is_fp16};

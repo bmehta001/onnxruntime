@@ -9,6 +9,9 @@
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/common/cuda_op_test_utils.h"
+#ifdef USE_WEBGPU
+#include "test/util/include/default_providers.h"
+#endif
 
 namespace onnxruntime {
 namespace test {
@@ -67,6 +70,77 @@ static void RunTest(int op_set,
   }
   test.Run(expect_result, expected_err_str, excluded_providers);
 }
+
+#ifdef USE_WEBGPU
+TEST(TopKOperator, Top1WebGpuStableReduction) {
+  const std::vector<float> input = {2, 9, 9, 1, 0, 4, 7, 7, 3, 7};
+  auto webgpu_ep = DefaultWebGpuExecutionProvider();
+  if (webgpu_ep == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  OpTester largest_test("TopK", 11);
+  largest_test.AddAttribute<int64_t>("largest", 1);
+  largest_test.AddInput<float>("X", {2, 5}, input);
+  largest_test.AddInput<int64_t>("K", {1}, {1});
+  largest_test.AddOutput<float>("Values", {2, 1}, {9, 7});
+  largest_test.AddOutput<int64_t>("Indices", {2, 1}, {1, 1});
+  largest_test.Config(options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+
+  webgpu_ep = DefaultWebGpuExecutionProvider();
+  if (webgpu_ep == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+  OpTester smallest_test("TopK", 11);
+  smallest_test.AddAttribute<int64_t>("largest", 0);
+  smallest_test.AddInput<float>("X", {2, 5}, input);
+  smallest_test.AddInput<int64_t>("K", {1}, {1});
+  smallest_test.AddOutput<float>("Values", {2, 1}, {0, 3});
+  smallest_test.AddOutput<int64_t>("Indices", {2, 1}, {4, 3});
+  smallest_test.Config(options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+
+  webgpu_ep = DefaultWebGpuExecutionProvider();
+  if (webgpu_ep == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+  OpTester transposed_test("TopK", 11);
+  transposed_test.AddAttribute<int64_t>("axis", 0);
+  transposed_test.AddInput<float>("X", {3, 2}, {1, 10, 9, 10, 3, 2});
+  transposed_test.AddInput<int64_t>("K", {1}, {1});
+  transposed_test.AddOutput<float>("Values", {1, 2}, {9, 10});
+  transposed_test.AddOutput<int64_t>("Indices", {1, 2}, {1, 0});
+  transposed_test.Config(options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+
+  std::vector<float> wide_input(513, -1.0f);
+  wide_input[256] = 10.0f;
+  wide_input[512] = 10.0f;
+  webgpu_ep = DefaultWebGpuExecutionProvider();
+  if (webgpu_ep == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+  OpTester wide_test("TopK", 11);
+  wide_test.AddInput<float>("X", {1, 513}, wide_input);
+  wide_test.AddInput<int64_t>("K", {1}, {1});
+  wide_test.AddOutput<float>("Values", {1, 1}, {10});
+  wide_test.AddOutput<int64_t>("Indices", {1, 1}, {256});
+  wide_test.Config(options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+
+  std::vector<MLFloat16> fp16_input(input.size());
+  ConvertFloatToMLFloat16(input.data(), fp16_input.data(), input.size());
+  webgpu_ep = DefaultWebGpuExecutionProvider();
+  if (webgpu_ep == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+  OpTester fp16_test("TopK", 11);
+  fp16_test.AddInput<MLFloat16>("X", {2, 5}, fp16_input);
+  fp16_test.AddInput<int64_t>("K", {1}, {1});
+  fp16_test.AddOutput<MLFloat16>("Values", {2, 1}, {MLFloat16(9.0f), MLFloat16(7.0f)});
+  fp16_test.AddOutput<int64_t>("Indices", {2, 1}, {1, 1});
+  fp16_test.Config(options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+}
+#endif
 
 TEST(TopKOperator, EmptyOuterDimension) {
   for (int opset : {9, 11}) {
