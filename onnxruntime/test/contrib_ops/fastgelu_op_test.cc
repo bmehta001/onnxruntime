@@ -393,6 +393,19 @@ TEST(FastGeluTest, FastGeluWithoutBiasFloat16_8) {
 
   RunFastGeluGpuTest(input_data, bias_data, output_data, input_dims, bias_dims, output_dims, false, true);
 }
+
+// Odd element count without bias must not drop the last element in the CUDA half2 path.
+TEST(FastGeluTest, FastGeluWithoutBiasFloat16_OddLength) {
+  std::vector<float> input_data = {0.8f, -0.5f, 0.0f, 1.f, 1.3f, 2.1f, 1.5f};
+  std::vector<float> bias_data = {};
+  std::vector<float> output_data = ComputeGelu(input_data);
+
+  std::vector<int64_t> input_dims = {1, 1, 7};
+  std::vector<int64_t> bias_dims = {};
+  std::vector<int64_t> output_dims = input_dims;
+
+  RunFastGeluGpuTest(input_data, bias_data, output_data, input_dims, bias_dims, output_dims, false, true);
+}
 #endif
 
 // CUDA only for BFloat16 type.
