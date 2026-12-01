@@ -216,7 +216,11 @@ void EmitStage(OStringStream& os, uint32_t radix, uint32_t sub_transform, uint32
   };
   auto load = [&](uint32_t q) {
     if (sub_transform > 1) {
-      os << "      let tw = f32(t % " << U(sub_transform) << ");\n";
+      // Each leg's twiddle is a power of one base angle; compute its trigonometric pair once.
+      os << "      let tw = f32(t % " << U(sub_transform) << ");\n"
+         << "      let base_twiddle = expi(" << F(sign * 2.0 * kPi / (static_cast<double>(radix) * sub_transform))
+         << " * tw);\n"
+         << "      var twiddle = base_twiddle;\n";
     }
     for (uint32_t j = 0; j < radix; ++j) {
       const std::string src = io.read("t + " + U(j * butterflies));
@@ -224,8 +228,10 @@ void EmitStage(OStringStream& os, uint32_t radix, uint32_t sub_transform, uint32
       if (j == 0 || sub_transform == 1) {
         os << src << ";\n";
       } else {
-        os << "cmul(" << src << ", expi(" << F(sign * 2.0 * kPi * j / (static_cast<double>(radix) * sub_transform))
-           << " * tw));\n";
+        os << "cmul(" << src << ", twiddle);\n";
+        if (j + 1 < radix) {
+          os << "      twiddle = cmul(twiddle, base_twiddle);\n";
+        }
       }
     }
   };
