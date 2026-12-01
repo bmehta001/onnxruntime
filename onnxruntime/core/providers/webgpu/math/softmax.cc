@@ -141,6 +141,41 @@ Status SoftmaxProgram::GenerateShaderCode(ShaderHelper& shader) const {
   return Status::OK();
 }
 
+Status SoftmaxStridedProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  shader.AddInput("x", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias |
+                           ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+  shader.AddOutput("result", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias);
+
+  const std::string thread_max_scalar_decl = is_fp32_
+                                                 ? "var row_max = x_element_t(-3.4028234663852886e+38f);\n"
+                                                 : "var row_max = x_element_t(-65504.0h);\n";
+
+  shader.MainFunctionBody()
+      << "  let inner_idx = (workgroup_idx % u32(uniforms.innerTiles)) * " << wg_ << "u + local_idx;\n"
+      << "  if (inner_idx >= u32(uniforms.innerSize)) {\n"
+      << "    return;\n"
+      << "  }\n"
+      << "  let outer_idx = workgroup_idx / u32(uniforms.innerTiles);\n"
+      << "  let row_stride = u32(uniforms.innerSize);\n"
+      << thread_max_scalar_decl
+      << "  var row_sum = x_element_t(0.0);\n"
+      << "  for (var axis_idx = 0u; axis_idx < u32(uniforms.axisSize); axis_idx++) {\n"
+      << "    let index = (outer_idx * u32(uniforms.axisSize) + axis_idx) * row_stride + inner_idx;\n"
+      << "    let value = x[index];\n"
+      << "    let new_max = max(row_max, value);\n"
+      << "    row_sum = row_sum * exp(row_max - new_max) + exp(value - new_max);\n"
+      << "    row_max = new_max;\n"
+      << "  }\n"
+      << "  for (var axis_idx = 0u; axis_idx < u32(uniforms.axisSize); axis_idx++) {\n"
+      << "    let index = (outer_idx * u32(uniforms.axisSize) + axis_idx) * row_stride + inner_idx;\n"
+      << "    var value = exp(x[index] - row_max) / row_sum;\n"
+      << "    value = max(value, x_element_t(0.0));\n"
+      << "    result[index] = value;\n"
+      << "  }\n";
+
+  return Status::OK();
+}
+
 Status Softmax::ComputeInternal(ComputeContext& context) const {
   const auto* input_tensor = context.Input(0);
   const TensorShape& input_shape = input_tensor->Shape();
@@ -152,6 +187,27 @@ Status Softmax::ComputeInternal(ComputeContext& context) const {
   // The `axis` attribute of the opset lower than version 13 describes the axis of the inputs when coerced to 2D,
   // the 0th axis most likely describes the batch_size, so transpose is not required on old opset versions.
   bool is_transpose_required = axis < input_rank - 1 && opset_ >= 13;
+
+  const size_t inner_size = input_shape.SizeFromDimension(axis + 1);
+  if (is_transpose_required && inner_size >= 32) {
+    const size_t outer_size = input_shape.SizeToDimension(axis);
+    const size_t axis_size = input_shape[axis];
+    const uint32_t workgroup_size = inner_size < 64 ? 32 : inner_size < 256 ? 64 : 128;
+    const size_t inner_tiles = (inner_size + workgroup_size - 1) / workgroup_size;
+    const bool is_fp32 = input_tensor->GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+
+    SoftmaxStridedProgram program{workgroup_size, is_fp32};
+    program
+        .AddInputs({{input_tensor, ProgramTensorMetadataDependency::TypeAndRank}})
+        .AddOutputs({{output_tensor, ProgramTensorMetadataDependency::TypeAndRank}})
+        .CacheHint(std::to_string(workgroup_size), is_fp32 ? "fp32" : "fp16")
+        .SetWorkgroupSize(workgroup_size)
+        .SetDispatchGroupSize(static_cast<uint32_t>(outer_size * inner_tiles))
+        .AddUniformVariables({static_cast<int32_t>(outer_size), static_cast<int32_t>(axis_size),
+                              static_cast<int32_t>(inner_size), static_cast<int32_t>(inner_tiles)});
+
+    return context.RunProgram(program);
+  }
 
   TensorShape transposed_input_shape;
   Tensor transposed_input_tensor;

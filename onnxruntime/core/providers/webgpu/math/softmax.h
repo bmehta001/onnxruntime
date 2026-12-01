@@ -51,5 +51,23 @@ class SoftmaxProgram final : public Program<SoftmaxProgram> {
   bool is_fp32_;
 };
 
+class SoftmaxStridedProgram final : public Program<SoftmaxStridedProgram> {
+ public:
+  SoftmaxStridedProgram(uint32_t wg, bool is_fp32)
+      : Program{"SoftmaxStrided"}, wg_{wg}, is_fp32_{is_fp32} {
+  }
+
+  Status GenerateShaderCode(ShaderHelper& sh) const override;
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"outerSize", ProgramUniformVariableDataType::Int32},
+                                          {"axisSize", ProgramUniformVariableDataType::Int32},
+                                          {"innerSize", ProgramUniformVariableDataType::Int32},
+                                          {"innerTiles", ProgramUniformVariableDataType::Int32});
+
+ private:
+  uint32_t wg_;
+  bool is_fp32_;
+};
+
 }  // namespace webgpu
 }  // namespace onnxruntime
