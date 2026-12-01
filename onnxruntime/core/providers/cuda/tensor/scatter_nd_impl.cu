@@ -53,6 +53,9 @@ struct FuncAssign {
 
 // One thread per updated element, so large slices are spread across threads instead of being copied
 // serially by the thread that owns the index.
+// With reduction 'none' and duplicate indices, several threads store to the same element and the winning
+// update is nondeterministic (as in the previous per-index kernel). The spec leaves this case undefined, and
+// enforcing an order would cost speed.
 template <typename T, typename TFunc>
 __global__ void _ScatterNDElementKernel(
     T* output_data,
