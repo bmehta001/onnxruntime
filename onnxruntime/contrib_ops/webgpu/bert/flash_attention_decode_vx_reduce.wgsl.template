@@ -76,8 +76,10 @@ $MAIN {
       for (var r = 0u; r < num_total_seq_length_tile; r += tile_size) {
         if (r + local_row < num_total_seq_length_tile) {
           let tile_meta = metadata.getByOffset(meta_base + r + local_row);
-          let rescale_f32 = tile_meta.y * exp(tile_meta.x - g_max) / g_sum;
-          value += input.getByOffset(in_offset + (r + local_row) * uniforms.head_size_vec + head_size_offset + local_col) * output_value_t(output_element_t(rescale_f32));
+          if (tile_meta.y > 0.0) {
+            let rescale_f32 = tile_meta.y * exp(tile_meta.x - g_max) / g_sum;
+            value += input.getByOffset(in_offset + (r + local_row) * uniforms.head_size_vec + head_size_offset + local_col) * output_value_t(output_element_t(rescale_f32));
+          }
         }
       }
     }

@@ -4550,13 +4550,13 @@ TEST(GroupQueryAttentionTest, WebGPU_SharedKV_SlidingWindow) {
 
   constexpr int batch_size = 1;
   constexpr int q_seq_len = 4;
-  constexpr int past_seq_len = 32;
+  constexpr int past_seq_len = 128;
   constexpr int num_heads = 2;
   constexpr int kv_num_heads = 1;
   constexpr int head_size = 8;
   constexpr int hidden_size = num_heads * head_size;
   constexpr int kv_hidden_size = kv_num_heads * head_size;
-  constexpr int local_window_size = 16;  // < past_seq_len to trigger sliding window
+  constexpr int local_window_size = 16;  // < one sequence tile to exercise skipped split tiles
   constexpr int total_seq_len = past_seq_len;
 
   OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
@@ -4564,12 +4564,9 @@ TEST(GroupQueryAttentionTest, WebGPU_SharedKV_SlidingWindow) {
   tester.AddAttribute<int64_t>("kv_num_heads", static_cast<int64_t>(kv_num_heads));
   tester.AddAttribute<int64_t>("local_window_size", static_cast<int64_t>(local_window_size));
 
-  std::vector<float> query_data(batch_size * q_seq_len * hidden_size);
-  std::vector<float> past_key_data(batch_size * kv_num_heads * past_seq_len * head_size);
-  std::vector<float> past_value_data(batch_size * kv_num_heads * past_seq_len * head_size);
-  for (size_t i = 0; i < query_data.size(); i++) query_data[i] = 0.1f * static_cast<float>(i % 7 + 1);
-  for (size_t i = 0; i < past_key_data.size(); i++) past_key_data[i] = 0.2f * static_cast<float>(i % 5 + 1);
-  for (size_t i = 0; i < past_value_data.size(); i++) past_value_data[i] = 0.3f * static_cast<float>(i % 3 + 1);
+  std::vector<float> query_data(batch_size * q_seq_len * hidden_size, 0.0f);
+  std::vector<float> past_key_data(batch_size * kv_num_heads * past_seq_len * head_size, 0.0f);
+  std::vector<float> past_value_data(batch_size * kv_num_heads * past_seq_len * head_size, 1.0f);
 
   tester.AddInput<float>("query", {batch_size, q_seq_len, hidden_size}, query_data);
   tester.AddInput<float>("key", {batch_size, 0, kv_hidden_size}, {});
@@ -4589,14 +4586,11 @@ TEST(GroupQueryAttentionTest, WebGPU_SharedKV_SlidingWindow) {
 
   const int output_size = batch_size * q_seq_len * hidden_size;
   tester.AddOutput<float>("output", {batch_size, q_seq_len, hidden_size},
-                          std::vector<float>(output_size, 0.0f));
-  const int present_size = batch_size * kv_num_heads * past_seq_len * head_size;
-  tester.AddOutput<float>("present_key", {batch_size, kv_num_heads, past_seq_len, head_size},
-                          std::vector<float>(present_size, 0.0f));
-  tester.AddOutput<float>("present_value", {batch_size, kv_num_heads, past_seq_len, head_size},
-                          std::vector<float>(present_size, 0.0f));
+                          std::vector<float>(output_size, 1.0f));
+  tester.AddOutput<float>("present_key", {batch_size, kv_num_heads, past_seq_len, head_size}, past_key_data);
+  tester.AddOutput<float>("present_value", {batch_size, kv_num_heads, past_seq_len, head_size}, past_value_data);
 
-  tester.SetOutputTolerance(1e6f);
+  tester.SetOutputTolerance(1e-5f);
 
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
   execution_providers.push_back(DefaultWebGpuExecutionProvider());
