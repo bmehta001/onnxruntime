@@ -464,6 +464,18 @@ Status ReduceKernel<allow_multi_axes>::ComputeInternal(ComputeContext& context) 
     return Status::OK();
   }
 
+  // These reductions are identities when the reduction volume is one.
+  if (reduce_size == 1 &&
+      (reduce_op_type == ReduceOpType::Max || reduce_op_type == ReduceOpType::Min ||
+       reduce_op_type == ReduceOpType::Mean || reduce_op_type == ReduceOpType::Sum ||
+       reduce_op_type == ReduceOpType::Prod)) {
+    auto output = context.Output(0, output_shape);
+    if (output->DataRaw() != input_tensor->DataRaw()) {
+      return Info().GetDataTransferManager().CopyTensor(*input_tensor, *output);
+    }
+    return Status::OK();
+  }
+
   // Prefer the naive Reduce path when the shared path would pay extra overhead (transposing non-innermost reduce axes).
   constexpr size_t kReduceNaiveMaxReduceSize = 128;
   constexpr size_t kReduceNaiveMinOutputSize = 20000;

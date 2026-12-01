@@ -129,6 +129,16 @@ const std::vector<float> kReduceL2Input{
     11.3203125f, 64.75f, 43.65625f, 0.83740234375f, 0.68505859375f, 33.5f};
 }  // namespace
 
+TEST(ReductionOpTest, SingletonReductionAxesCopyOnWebGpu) {
+  RunReduceOnWebGpu<float>("ReduceMax", {2, 1}, {-3.0f, 4.0f}, {1}, 0, {2}, {-3.0f, 4.0f});
+  RunReduceOnWebGpu<float>("ReduceMin", {2, 1}, {-3.0f, 4.0f}, {1}, 1, {2, 1}, {-3.0f, 4.0f});
+  RunReduceOnWebGpu<float>("ReduceMean", {2, 1, 2}, {1.0f, 2.0f, 3.0f, 4.0f}, {1}, 0, {2, 2},
+                           {1.0f, 2.0f, 3.0f, 4.0f});
+  RunReduceOnWebGpu<float>("ReduceSum", {3, 1}, {1.25f, -2.0f, 3.0f}, {1}, 0, {3}, {1.25f, -2.0f, 3.0f});
+  RunReduceOnWebGpu<float>("ReduceProd", {2, 1, 2}, {1.0f, 2.0f, 3.0f, 4.0f}, {1}, 1, {2, 1, 2},
+                           {1.0f, 2.0f, 3.0f, 4.0f});
+}
+
 TEST(ReductionOpTest, ReduceL2_Float16_SharedPath_LargeSumOfSquares_WebGpu) {
   RunReduceOnWebGpu<MLFloat16>("ReduceL2", {2, 3, 4}, FloatsToMLFloat16s(kReduceL2Input), {0, 1, 2}, 0, {},
                                FloatsToMLFloat16s({272.0f}), 0.25f);
