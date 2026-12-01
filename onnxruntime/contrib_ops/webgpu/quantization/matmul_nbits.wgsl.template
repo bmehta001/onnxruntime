@@ -121,8 +121,8 @@ $MAIN {
 #if component_b == 1
         let b_value_lower = vec4<output_element_t>(unpack4xU8(b_value & 0x0F0F0F0Fu)) - vec4<output_element_t>(zero);
         let b_value_upper = vec4<output_element_t>(unpack4xU8((b_value >> 4) & 0x0F0F0F0Fu)) - vec4<output_element_t>(zero);
-        let b0 = vec4<output_element_t>(b_value_lower[0], b_value_upper[0], b_value_lower[1], b_value_upper[1]) * scale_b;
-        let b1 = vec4<output_element_t>(b_value_lower[2], b_value_upper[2], b_value_lower[3], b_value_upper[3]) * scale_b;
+        let b0 = vec4<output_element_t>(b_value_lower[0], b_value_upper[0], b_value_lower[1], b_value_upper[1]);
+        let b1 = vec4<output_element_t>(b_value_lower[2], b_value_upper[2], b_value_lower[3], b_value_upper[3]);
 #if component_a == 1
         sum += dot(vec4<acc_element_t>(vec4<output_element_t>(tile_A[a_offset], tile_A[a_offset + 1], tile_A[a_offset + 2], tile_A[a_offset + 3])), vec4<acc_element_t>(b0)) +
                     dot(vec4<acc_element_t>(vec4<output_element_t>(tile_A[a_offset + 4], tile_A[a_offset + 5], tile_A[a_offset + 6], tile_A[a_offset + 7])), vec4<acc_element_t>(b1));
@@ -136,8 +136,8 @@ $MAIN {
         for (var i = 0u; i < component_b; i++) {
             let b_value_lower = vec4<output_element_t>(unpack4xU8(b_value[i] & 0x0F0F0F0Fu)) - vec4<output_element_t>(zero);
             let b_value_upper = vec4<output_element_t>(unpack4xU8((b_value[i] >> 4) & 0x0F0F0F0Fu)) - vec4<output_element_t>(zero);
-            let b0 = vec4<output_element_t>(b_value_lower[0], b_value_upper[0], b_value_lower[1], b_value_upper[1]) * scale_b;
-            let b1 = vec4<output_element_t>(b_value_lower[2], b_value_upper[2], b_value_lower[3], b_value_upper[3]) * scale_b;
+            let b0 = vec4<output_element_t>(b_value_lower[0], b_value_upper[0], b_value_lower[1], b_value_upper[1]);
+            let b1 = vec4<output_element_t>(b_value_lower[2], b_value_upper[2], b_value_lower[3], b_value_upper[3]);
 #if component_a == 1
             sum += dot(vec4<acc_element_t>(vec4<output_element_t>(tile_A[a_offset], tile_A[a_offset + 1], tile_A[a_offset + 2], tile_A[a_offset + 3])), vec4<acc_element_t>(b0)) +
                         dot(vec4<acc_element_t>(vec4<output_element_t>(tile_A[a_offset + 4], tile_A[a_offset + 5], tile_A[a_offset + 6], tile_A[a_offset + 7])), vec4<acc_element_t>(b1));
@@ -156,7 +156,7 @@ $MAIN {
         var sum = acc_element_t(0);
         var a_offset = idx * (4 / component_a) * component_b;
 #if component_b == 1
-        let b_value_unpacked = (vec4<output_element_t>(unpack4xU8(b_value)) - vec4<output_element_t>(zero)) * scale_b;
+        let b_value_unpacked = vec4<output_element_t>(unpack4xU8(b_value)) - vec4<output_element_t>(zero);
 #if component_a == 1
         sum += dot(vec4<acc_element_t>(vec4<output_element_t>(tile_A[a_offset], tile_A[a_offset + 1], tile_A[a_offset + 2], tile_A[a_offset + 3])), vec4<acc_element_t>(b_value_unpacked));
 #elif component_a == 2
@@ -166,7 +166,7 @@ $MAIN {
 #endif
 #else
         for (var i = 0u; i < component_b; i++) {
-            let b_value_unpacked = (vec4<output_element_t>(unpack4xU8(b_value[i])) - vec4<output_element_t>(zero)) * scale_b;
+            let b_value_unpacked = vec4<output_element_t>(unpack4xU8(b_value[i])) - vec4<output_element_t>(zero);
 #if component_a == 1
             sum += dot(vec4<acc_element_t>(vec4<output_element_t>(tile_A[a_offset], tile_A[a_offset + 1], tile_A[a_offset + 2], tile_A[a_offset + 3])), vec4<acc_element_t>(b_value_unpacked));
             a_offset += 4;
@@ -188,10 +188,10 @@ $MAIN {
         let b_data_2 = vec4<output_element_t>(unpack4xU8((b_value >> 4) & 0x03030303u)) - vec4<output_element_t>(zero);
         let b_data_3 = vec4<output_element_t>(unpack4xU8((b_value >> 6) & 0x03030303u)) - vec4<output_element_t>(zero);
 
-        let b0 = vec4<output_element_t>(b_data_0[0], b_data_1[0], b_data_2[0], b_data_3[0]) * scale_b;
-        let b1 = vec4<output_element_t>(b_data_0[1], b_data_1[1], b_data_2[1], b_data_3[1]) * scale_b;
-        let b2 = vec4<output_element_t>(b_data_0[2], b_data_1[2], b_data_2[2], b_data_3[2]) * scale_b;
-        let b3 = vec4<output_element_t>(b_data_0[3], b_data_1[3], b_data_2[3], b_data_3[3]) * scale_b;
+        let b0 = vec4<output_element_t>(b_data_0[0], b_data_1[0], b_data_2[0], b_data_3[0]);
+        let b1 = vec4<output_element_t>(b_data_0[1], b_data_1[1], b_data_2[1], b_data_3[1]);
+        let b2 = vec4<output_element_t>(b_data_0[2], b_data_1[2], b_data_2[2], b_data_3[2]);
+        let b3 = vec4<output_element_t>(b_data_0[3], b_data_1[3], b_data_2[3], b_data_3[3]);
 
 #if component_a == 1
         sum += dot(vec4<acc_element_t>(vec4<output_element_t>(tile_A[a_offset], tile_A[a_offset + 1], tile_A[a_offset + 2], tile_A[a_offset + 3])), vec4<acc_element_t>(b0)) +
@@ -214,10 +214,10 @@ $MAIN {
             let b_data_2 = vec4<output_element_t>(unpack4xU8((b_value[i] >> 4) & 0x03030303u)) - vec4<output_element_t>(zero);
             let b_data_3 = vec4<output_element_t>(unpack4xU8((b_value[i] >> 6) & 0x03030303u)) - vec4<output_element_t>(zero);
 
-            let b0 = vec4<output_element_t>(b_data_0[0], b_data_1[0], b_data_2[0], b_data_3[0]) * scale_b;
-            let b1 = vec4<output_element_t>(b_data_0[1], b_data_1[1], b_data_2[1], b_data_3[1]) * scale_b;
-            let b2 = vec4<output_element_t>(b_data_0[2], b_data_1[2], b_data_2[2], b_data_3[2]) * scale_b;
-            let b3 = vec4<output_element_t>(b_data_0[3], b_data_1[3], b_data_2[3], b_data_3[3]) * scale_b;
+            let b0 = vec4<output_element_t>(b_data_0[0], b_data_1[0], b_data_2[0], b_data_3[0]);
+            let b1 = vec4<output_element_t>(b_data_0[1], b_data_1[1], b_data_2[1], b_data_3[1]);
+            let b2 = vec4<output_element_t>(b_data_0[2], b_data_1[2], b_data_2[2], b_data_3[2]);
+            let b3 = vec4<output_element_t>(b_data_0[3], b_data_1[3], b_data_2[3], b_data_3[3]);
 
 #if component_a == 1
             sum += dot(vec4<acc_element_t>(vec4<output_element_t>(tile_A[a_offset], tile_A[a_offset + 1], tile_A[a_offset + 2], tile_A[a_offset + 3])), vec4<acc_element_t>(b0)) +
@@ -243,7 +243,7 @@ $MAIN {
         // `sum` is already acc_element_t: the dot products above are widened at the
         // operands, so nothing here is a temporary that Dawn/D3D12 could re-demote to
         // f16 when 'enable f16;' is active.
-        inter_results[local_row_offset + idy][idx] += sum;
+        inter_results[local_row_offset + idy][idx] += sum * acc_element_t(scale_b);
       }
     }
     workgroupBarrier();
