@@ -409,6 +409,9 @@ struct ScatterNDDispatchTarget {
     }
     // Duplicate indices are allowed with a reduction, and every update targets the whole tensor when the
     // index depth is 0.
+    // With reduction 'none', duplicate indices are treated as non-overlapping: the spec leaves the result
+    // undefined, but concurrent writes to the same element are a C++ data race and the winning update is
+    // nondeterministic. Detecting duplicates or serializing would cost speed, so this is left as-is.
     const bool overlap = prepare.serialize_updates || reduction != ScatterND::Reduction::None;
 
     switch (reduction) {
