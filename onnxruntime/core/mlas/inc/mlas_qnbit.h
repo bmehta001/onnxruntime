@@ -50,6 +50,7 @@ struct MLAS_QNBIT_GEMM_DATA_PARAMS {
     const void* QuantBDataWorkspace;              ///< address of quantized B (quantized n-bit int values)
     const std::byte* PackedQuantBData = nullptr;  /// address of packed quantized B data
     const T* QuantBScale = nullptr;               ///< address of scale values of quantized B, one per block
+    bool QuantBScaleIsExternal = false;           ///< QuantBScale is row-major and not stored in packed B
     const void* QuantBZeroPoint = nullptr;        ///< optional address of zero point values of quantized B, one per block
     const T* QuantBBlkSum = nullptr;              ///< optional address of scale * zp, one per block
 
@@ -219,6 +220,8 @@ MlasQNBitGemmPackQuantBDataSize(
  *
  * If the function is called with QuantBData, QuantBScale, and QuantBZeroPoint
  * additional BlkSum (Scale * zeropoint) is computed and stored at the second part of PackedQuantBDataAndOrBlkSum.
+ * A symmetric Q4 CompInt8 kernel may instead read scales from the original row-major input at compute time; in that
+ * case the scale pointer is not retained and no scale copy is stored in the packed buffer.
  *
  * Because ORT OpKernel::PrePack is called for each input (in this case, QuantBData,
  * QuantBScale, and QuantBZeroPoint) separately, this function may be called 3 times, first with QuantBData,
@@ -272,6 +275,19 @@ MlasQNBitGemmScalesPacked(
     MLAS_QNBIT_GEMM_COMPUTE_TYPE ComputeType,
     bool HasZeroPoint,
     const MLAS_BACKEND_KERNEL_SELECTOR_CONFIG* BackendKernelSelectorConfig
+);
+
+/**
+ * @brief Whether the selected compute path reads symmetric 4-bit scales from the original row-major input.
+ *
+ * When true, the caller must keep QuantBScale available at compute time. It is not retained by MLAS.
+ */
+bool MLASCALL
+MlasQNBitGemmScalesAreExternal(
+    size_t BlkBitWidth,
+    size_t BlkLen,
+    MLAS_QNBIT_GEMM_COMPUTE_TYPE ComputeType,
+    bool HasZeroPoint
 );
 
 /**

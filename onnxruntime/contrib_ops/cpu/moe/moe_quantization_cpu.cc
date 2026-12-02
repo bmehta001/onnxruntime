@@ -1158,14 +1158,17 @@ Status QMoECPU<T>::InitQNBitPacked(QNBitPackedExperts& packed, const QNBitEligib
   packed.scales_packed = MlasQNBitGemmScalesPacked(
       static_cast<size_t>(cols), static_cast<size_t>(expert_weight_bits_), static_cast<size_t>(block_size_),
       qnbit_compute_type_, packed.has_zero_point, &mlas_backend_kernel_selector_config_);
-  // CompInt8 copies the scales into the packed buffer (with the block sums) where the platform uses
-  // the block-sum kernels: every x64 CompInt8 kernel and 8-bit elsewhere. MlasQNBitGemmBatch then
-  // reads them from there and ignores QuantBScale. Elsewhere (e.g. the ARM64 NEON 4-bit CompInt8
-  // kernel) only a backend that reports MlasQNBitGemmScalesPacked folds them.
+  // CompInt8 generally copies scales into the packed buffer where the platform uses block-sum kernels.
+  // Some AVX2 symmetric Q4 kernels instead read row-major scales at compute time.
   bool scales_in_packed = (qnbit_compute_type_ == SQNBIT_CompInt8);
 #if !defined(MLAS_TARGET_AMD64_IX86)
   scales_in_packed = scales_in_packed && (expert_weight_bits_ == 8 || packed.scales_packed);
 #endif
+  if (MlasQNBitGemmScalesAreExternal(
+          static_cast<size_t>(expert_weight_bits_), static_cast<size_t>(block_size_), qnbit_compute_type_,
+          packed.has_zero_point)) {
+    scales_in_packed = false;
+  }
   packed.scales_in_packed = scales_in_packed || packed.scales_packed;
 
   if constexpr (std::is_same_v<T, MLFloat16>) {

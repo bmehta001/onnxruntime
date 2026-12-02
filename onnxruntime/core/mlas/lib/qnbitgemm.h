@@ -58,8 +58,9 @@ inline constexpr size_t kSq2BitAvx512WeightKBlockGroup = 4;
 
 template <typename T, int BlkBitWidth>
 struct PackedQuantBDataStruct {
-    // OmitBlkSum: the buffer has no QuantBBlkSum region (QuantBBlkSum is null) and the kernel derives the
-    // block sums from the packed scales. Only valid when QuantAUnsigned is false.
+    // OmitBlkSum: the buffer has no QuantBBlkSum or scale region. QuantBScale remains row-major and is
+    // supplied at compute time; kernels consume it directly or use transient storage for packed layouts.
+    // Only valid when QuantAUnsigned is false.
     PackedQuantBDataStruct(void* PackedQuantBWorkspace, size_t N, size_t BlockCountK, size_t BlkLen, bool QuantAUnsigned, bool OmitBlkSum = false)
         : QuantBWorkspace_(PackedQuantBWorkspace), N_(N), BlockCountK_(BlockCountK), BlkLen_(BlkLen)
     {
@@ -101,7 +102,7 @@ struct PackedQuantBDataStruct {
         QuantBBlkSum = (T*)MlasAlignAddress(QuantBBlkSum, MlasQNBitQuantBBlkSumAlignment());
 
         if (OmitBlkSum) {
-            PackedQuantBScale = QuantBBlkSum;
+            PackedQuantBScale = nullptr;
             QuantBBlkSum = nullptr;
             BlkUnsignedQuantAZeroPointCorrection = nullptr;
         } else if (QuantAUnsigned) {
@@ -163,6 +164,30 @@ struct MLAS_QNBIT_GEMM_DISPATCH {
     typedef bool(Q4BitGemmCompInt8OmitsBlkSum_Fn)(size_t BlkLen, bool HasZeroPoint);
 
     Q4BitGemmCompInt8OmitsBlkSum_Fn* Q4BitGemmCompInt8OmitsBlkSum = nullptr;
+
+    /**
+     * Re-layouts row-major scales transiently before invoking the regular symmetric Q4 CompInt8 kernel.
+     * This is paired with Q4BitGemmCompInt8OmitsBlkSum and must not retain the input pointer.
+     */
+    typedef size_t(SQ4BitGemmKernel_BlkSum_CompInt8_ExternalScale_Fn)(
+        size_t BlkLen,
+        const std::byte* QuantA,
+        const float* QuantAScale,
+        const std::byte* QuantBData,
+        const float* QuantBScale,
+        const std::byte* QuantBZeroPoint,
+        float* C,
+        size_t CountM,
+        size_t CountN,
+        size_t CountK,
+        size_t BlockCountK,
+        const float* Bias,
+        size_t ldc,
+        const float* ABlockSum,
+        const float* QuantBBlkSum
+    );
+
+    SQ4BitGemmKernel_BlkSum_CompInt8_ExternalScale_Fn* SQ4BitGemmKernel_BlkSum_CompInt8_ExternalScale = nullptr;
 
     /** Gets size of packed quantized B data containing 8-bit integers. See MlasQNBitGemmPackQuantBDataSize(). */
     typedef size_t(Q8BitGemmPackQuantBDataSize_Fn)(

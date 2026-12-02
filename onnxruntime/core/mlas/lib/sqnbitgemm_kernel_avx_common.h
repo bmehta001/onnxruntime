@@ -76,7 +76,7 @@ QNBitGemmPackQuantBDataSizeImpl(
     const SafeInt<size_t> BlockCount = SafeInt<size_t>(N) * BlockCountK;
     if (ComputeType == SQNBIT_CompInt8) {
         SafeInt<size_t> PackedQuantBDataSize = BlockCount * BlkDataSize;
-        const SafeInt<size_t> ScaleSize = BlockCount * sizeof(float);
+        SafeInt<size_t> ScaleSize = BlockCount * sizeof(float);
         SafeInt<size_t> BlkSumSize = SafeInt<size_t>(MlasDivRoundup(N, 16)) * BlockCountK * 16 * sizeof(float);
 
         // avx512 requires alignment on a 64-byte boundary
@@ -84,7 +84,9 @@ QNBitGemmPackQuantBDataSizeImpl(
         PackedQuantBDataSize += SafeInt<size_t>(PackedQuantBDataAlignment) - 1;
         constexpr size_t BlkSumAlignment = MlasQNBitQuantBBlkSumAlignment();
         if (OmitBlkSum) {
-            // The scales start at the BlkSum-aligned address after the data (see PackedQuantBDataStruct).
+            // Symmetric Q4 CompInt8 kernels derive block sums from transient scale tiles.
+            // The scales are read from the original row-major input at compute time.
+            ScaleSize = 0;
             BlkSumSize = 0;
         }
         BlkSumSize += SafeInt<size_t>(BlkSumAlignment) - 1;
@@ -563,11 +565,11 @@ PackQuantBDataAndBlkSum(
         PackQuantB(QuantBDataBegin, PackedQuantB.PackedQuantBData, ThreadPool, N, BlockCountK, BlkLen, SubBlkLen);
     }
 
-    if (QuantBScaleBegin) {
+    if (QuantBScaleBegin && PackedQuantB.PackedQuantBScale != nullptr) {
         std::copy(QuantBScaleBegin, QuantBScaleBegin + N * BlockCountK, PackedQuantB.PackedQuantBScale);
     }
 
-    if ((QuantBScaleBegin && !HasZeroPoint) || QuantBZPBegin) {
+    if (PackedQuantB.PackedQuantBScale != nullptr && ((QuantBScaleBegin && !HasZeroPoint) || QuantBZPBegin)) {
         ComputePackBlkSum(BlkLen, SubBlkLen, N, PackedQuantB.PackedQuantBScale, QuantBZPBegin, PackedQuantB.QuantBBlkSum, ThreadPool, BlockCountK);
     }
 }

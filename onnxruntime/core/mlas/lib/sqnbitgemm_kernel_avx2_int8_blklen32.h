@@ -471,7 +471,7 @@ accumulate_blklen32_r1c1blk1_avx2(
 #endif
 }
 
-template <bool vnni>
+template <bool vnni, bool ExternalScale = false>
 MLAS_FORCEINLINE void
 Q4Int8Gemm2x4x2BlkLen32Avx2(
     const std::byte* QuantA,
@@ -505,8 +505,8 @@ Q4Int8Gemm2x4x2BlkLen32Avx2(
     const size_t StrideQuantBDataCol = BlockCountK * MlasQNBitBlkDataSizeInBytes(BlkBitWidth4, BlkLen32);
     const size_t StrideQuantBData2 = 2 * MlasQNBitBlkDataSizeInBytes(BlkBitWidth4, BlkLen32);
     const size_t StrideQuantBData1 = 1 * MlasQNBitBlkDataSizeInBytes(BlkBitWidth4, BlkLen32);
-    const size_t StrideQuantBScale2 = 2;
-    const size_t StrideQuantBScale1 = 1;
+    const size_t StrideQuantBScale2 = ExternalScale ? BlockCountK : 2;
+    const size_t StrideQuantBScale1 = ExternalScale ? BlockCountK : 1;
 
     for (size_t m = 0; m < CountM; m += NRows2) {
         const std::byte* QuantBDataColPtr = QuantBData;
@@ -554,7 +554,7 @@ Q4Int8Gemm2x4x2BlkLen32Avx2(
                 QuantAPtr += BlkLen32 * PerAccuBlk2;
                 QuantAScalePtr += PerAccuBlk2;
                 QuantBDataPtr += BlkDataSizeInBytes16 * PerAccuBlk2 * NCols4;
-                QuantBScalePtr += PerAccuBlk2 * NCols4;
+                QuantBScalePtr += ExternalScale ? PerAccuBlk2 : PerAccuBlk2 * NCols4;
             }  // k_blks_remaining
 
             // TODO: use a loop in case PerAccuBlk2 is not 2.
@@ -908,7 +908,7 @@ Q8Int8GemmR2xC1BlkLen32Avx2(
     }
 }
 
-template <bool vnni>
+template <bool vnni, bool ExternalScale = false>
 MLAS_FORCEINLINE void
 Q4Int8GemmXx4BlkLen32Avx2(
     const std::byte* QuantA,
@@ -941,8 +941,8 @@ Q4Int8GemmXx4BlkLen32Avx2(
     const size_t StrideQuantBDataCol = BlockCountK * MlasQNBitBlkDataSizeInBytes(BlkBitWidth4, BlkLen32);
     const size_t StrideQuantBData2 = 2 * MlasQNBitBlkDataSizeInBytes(BlkBitWidth4, BlkLen32);
     const size_t StrideQuantBData1 = 1 * MlasQNBitBlkDataSizeInBytes(BlkBitWidth4, BlkLen32);
-    const size_t StrideQuantBScale2 = 2;
-    const size_t StrideQuantBScale1 = 1;
+    const size_t StrideQuantBScale2 = ExternalScale ? BlockCountK : 2;
+    const size_t StrideQuantBScale1 = ExternalScale ? BlockCountK : 1;
 
     for (size_t m = 0; m < CountM; m++) {
         const std::byte* QuantBDataColPtr = QuantBData;
@@ -989,7 +989,7 @@ Q4Int8GemmXx4BlkLen32Avx2(
                 QuantAPtr += BlkLen32 * PerAccuBlk2;
                 QuantAScalePtr += PerAccuBlk2;
                 QuantBDataPtr += BlkDataSizeInBytes16 * PerAccuBlk2 * NCols4;
-                QuantBScalePtr += PerAccuBlk2 * NCols4;
+                QuantBScalePtr += ExternalScale ? PerAccuBlk2 : PerAccuBlk2 * NCols4;
             }
 
             // TODO: use a loop in case PerAccuBlk2 is not 2.
@@ -1289,7 +1289,7 @@ Q8Int8GemmR1xC1BlkLen32Avx2(
     }
 }
 
-template <bool vnni>
+template <bool vnni, bool ExternalScale = false>
 MLAS_FORCEINLINE
     size_t
     MlasQ4Int8GemmKernelBlkLen32Avx2(
@@ -1324,7 +1324,7 @@ MLAS_FORCEINLINE
     size_t multipleCols = CountN - remainingCols;
 
     if (multipleRows > 0 && multipleCols > 0) {
-        Q4Int8Gemm2x4x2BlkLen32Avx2<vnni>(
+        Q4Int8Gemm2x4x2BlkLen32Avx2<vnni, ExternalScale>(
             QuantA,
             QuantAScale,
             QuantBData,
@@ -1352,7 +1352,7 @@ MLAS_FORCEINLINE
     }
 
     if (remainingRows > 0 && multipleCols > 0) {
-        Q4Int8GemmXx4BlkLen32Avx2<vnni>(
+        Q4Int8GemmXx4BlkLen32Avx2<vnni, ExternalScale>(
             QuantA + multipleRows * lda,
             QuantAScale + multipleRows * lda_scale,
             QuantBData,

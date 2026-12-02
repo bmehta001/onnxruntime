@@ -798,6 +798,9 @@ Status MatMulNBits<T1>::PrePack(const Tensor& input_tensor, int input_idx, /*out
       // call with QuantBData == nullptr to finalize it. This is byte-identical to the staged
       // scales + zero_points packing it replaces.
       bool finalize_scale_zp_into_packed_b = effective_compute_type == SQNBIT_CompInt8 && scale_ptr != nullptr;
+      if (MlasQNBitGemmScalesAreExternal(nbits_, block_size_, effective_compute_type, has_zp_input_)) {
+        finalize_scale_zp_into_packed_b = false;
+      }
 #if !defined(MLAS_TARGET_AMD64_IX86)
       // On ARM64 the scales/zero points are folded into B only for 8-bit, or for 4-bit when MLAS bakes
       // them in (KleidiAI). For 4-bit non-KleidiAI they are applied at compute time and must not be
@@ -1124,6 +1127,9 @@ Status MatMulNBits<MLFloat16>::PrePack(const Tensor& input_tensor, int input_idx
     // call with QuantBData == nullptr to finalize it. This is byte-identical to the staged
     // scales + zero_points packing it replaces.
     bool finalize_scale_zp_into_packed_b = effective_compute_type == SQNBIT_CompInt8 && scales_fp32_ != nullptr;
+    if (MlasQNBitGemmScalesAreExternal(nbits_, block_size_, effective_compute_type, has_zp_input_)) {
+      finalize_scale_zp_into_packed_b = false;
+    }
 #if !defined(MLAS_TARGET_AMD64_IX86)
     // On ARM64 the scales/zero points are folded into B only for 8-bit, or for 4-bit when MLAS bakes
     // them in (KleidiAI). For 4-bit non-KleidiAI they are applied at compute time and must not be
@@ -1207,6 +1213,10 @@ Status MatMulNBits<T1>::UseSharedPrePackedBuffers(std::vector<BufferUniquePtr>& 
       const auto effective_compute_type = compute_type_ == HQNBIT_CompInt8 ? SQNBIT_CompInt8 : compute_type_;
       bool shared_packed_b_finalized = effective_compute_type == SQNBIT_CompInt8 &&
                                        OpKernel::Info().TryGetConstantInput(InputIndex::scales, &scales);
+      if (shared_packed_b_finalized &&
+          MlasQNBitGemmScalesAreExternal(nbits_, block_size_, effective_compute_type, has_zp_input_)) {
+        shared_packed_b_finalized = false;
+      }
 #if defined(MLAS_TARGET_ARM64)
       // 4-bit scales are folded into B only when MLAS reports backend support.
       shared_packed_b_finalized =

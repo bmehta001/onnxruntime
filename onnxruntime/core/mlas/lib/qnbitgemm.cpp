@@ -510,6 +510,20 @@ MlasQNBitGemmScalesPacked(
     );
 }
 
+bool MLASCALL
+MlasQNBitGemmScalesAreExternal(
+    size_t BlkBitWidth,
+    size_t BlkLen,
+    MLAS_QNBIT_GEMM_COMPUTE_TYPE ComputeType,
+    bool HasZeroPoint
+) {
+    const auto* Dispatch = GetMlasPlatform().QNBitGemmDispatch;
+    return BlkBitWidth == 4 && ComputeType == SQNBIT_CompInt8 && !HasZeroPoint &&
+           Dispatch != nullptr && Dispatch->Q4BitGemmCompInt8OmitsBlkSum != nullptr &&
+           Dispatch->SQ4BitGemmKernel_BlkSum_CompInt8_ExternalScale != nullptr &&
+           Dispatch->Q4BitGemmCompInt8OmitsBlkSum(BlkLen, HasZeroPoint);
+}
+
 namespace
 {
 
@@ -1007,8 +1021,13 @@ SQ4BitGemm_CompInt8(
 #ifdef MLAS_TARGET_AMD64_IX86
         else if (GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmKernel_BlkSum_CompInt8 != nullptr)
         {
-            // Null when the packed layout omits the block sums; the kernel derives them from the scales.
+            // Null when the packed layout omits block sums; external scales are re-laid out by the callback.
             const float* b_blk_sum = (QuantBBlkSum == nullptr) ? nullptr : QuantBBlkSum + n * k_blks;
+            auto* gemm_kernel =
+                DataParams->QuantBScaleIsExternal
+                    ? GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmKernel_BlkSum_CompInt8_ExternalScale
+                    : GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmKernel_BlkSum_CompInt8;
+            assert(gemm_kernel != nullptr);
             if (to_fp16) {
                 // fp16 output and a post-processor are never set together by the operator, so the
                 // fp32-branch post-processing does not apply here; assert rather than silently
@@ -1016,7 +1035,7 @@ SQ4BitGemm_CompInt8(
                 assert(DataParams->PostProcessor == nullptr);
                 StripCToFp16(
                     [&](float* c_out, size_t c_out_ldc) {
-                        GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmKernel_BlkSum_CompInt8(
+                        gemm_kernel(
                             BlkLen,
                             QuantA,
                             QuantAScale,
@@ -1037,7 +1056,7 @@ SQ4BitGemm_CompInt8(
                     CFp16 + n, RangeCountM, CountN, ldc
                 );
             } else {
-                GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmKernel_BlkSum_CompInt8(
+                gemm_kernel(
                     BlkLen,
                     QuantA,
                     QuantAScale,
@@ -1615,11 +1634,18 @@ MlasQNBitGemmBatch(
                 reinterpret_cast<std::byte*>(Workspace) + gemm_i * PerGemmWorkspaceStride;
             if (Variant == SQ4BitGemmVariant_CompInt8 && GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmKernel_BlkSum_CompInt8 != nullptr) {
                 PackedQuantBDataStruct<T, 4> packed_quant_b(const_cast<void*>(Data->QuantBDataWorkspace), N, BlockCountK, BlkLen, false, Q4BitCompInt8OmitsBlkSum(GetMlasPlatform().QNBitGemmDispatch, BlkLen, Data->QuantBZeroPoint != nullptr));
-                const_cast<MLAS_QNBIT_GEMM_DATA_PARAMS<T>*>(Data)->PackedQuantBData = packed_quant_b.PackedQuantBData;
-                const_cast<MLAS_QNBIT_GEMM_DATA_PARAMS<T>*>(Data)->QuantBBlkSum = packed_quant_b.QuantBBlkSum;
-                const_cast<MLAS_QNBIT_GEMM_DATA_PARAMS<T>*>(Data)->QuantBScale = packed_quant_b.PackedQuantBScale;
+                auto data = *Data;
+                data.PackedQuantBData = packed_quant_b.PackedQuantBData;
+                data.QuantBBlkSum = packed_quant_b.QuantBBlkSum;
+                data.QuantBScaleIsExternal = packed_quant_b.PackedQuantBScale == nullptr;
+                if (!data.QuantBScaleIsExternal) {
+                    data.QuantBScale = packed_quant_b.PackedQuantBScale;
+                } else {
+                    assert(data.QuantBScale != nullptr);
+                }
                 PerGemmQuantAWorkspace per_gemm_quant_a_workspace(PerGemmWorkspace, M, BlockCountK, BlkLen);
-                ComputeOperation(BlkLen, K, Data, &per_gemm_quant_a_workspace, 0, M, 0, N, BackendKernelSelectorConfig);
+                ComputeOperation(
+                    BlkLen, K, &data, &per_gemm_quant_a_workspace, 0, M, 0, N, BackendKernelSelectorConfig);
             } else if (Variant == SQ8BitGemmVariant_CompInt8 && GetMlasPlatform().QNBitGemmDispatch->SQ8BitGemmKernel_BlkSum_CompInt8 != nullptr) {
                 PackedQuantBDataStruct<T, 8> packed_quant_b(const_cast<void*>(Data->QuantBDataWorkspace), N, BlockCountK, BlkLen, GetMlasPlatform().ArmNeonIsQuantActivationsUnsigned);
                 const_cast<MLAS_QNBIT_GEMM_DATA_PARAMS<T>*>(Data)->PackedQuantBData = packed_quant_b.PackedQuantBData;
@@ -1703,12 +1729,20 @@ MlasQNBitGemmBatch(
             reinterpret_cast<std::byte*>(Workspace) + gemm_i * PerGemmWorkspaceStride;
         if (Variant == SQ4BitGemmVariant_CompInt8 && GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmKernel_BlkSum_CompInt8 != nullptr) {
             PackedQuantBDataStruct<T, 4> packed_quant_b(const_cast<void*>(Data->QuantBDataWorkspace), N, BlockCountK, BlkLen, false, Q4BitCompInt8OmitsBlkSum(GetMlasPlatform().QNBitGemmDispatch, BlkLen, Data->QuantBZeroPoint != nullptr));
-            const_cast<MLAS_QNBIT_GEMM_DATA_PARAMS<T>*>(Data)->PackedQuantBData = packed_quant_b.PackedQuantBData;
-            const_cast<MLAS_QNBIT_GEMM_DATA_PARAMS<T>*>(Data)->QuantBBlkSum = packed_quant_b.QuantBBlkSum;
-            const_cast<MLAS_QNBIT_GEMM_DATA_PARAMS<T>*>(Data)->QuantBScale = packed_quant_b.PackedQuantBScale;
+            auto data = *Data;
+            data.PackedQuantBData = packed_quant_b.PackedQuantBData;
+            data.QuantBBlkSum = packed_quant_b.QuantBBlkSum;
+            data.QuantBScaleIsExternal = packed_quant_b.PackedQuantBScale == nullptr;
+            if (!data.QuantBScaleIsExternal) {
+                data.QuantBScale = packed_quant_b.PackedQuantBScale;
+            } else {
+                assert(data.QuantBScale != nullptr);
+            }
 
             PerGemmQuantAWorkspace per_gemm_quant_a_workspace(PerGemmWorkspace, M, BlockCountK, BlkLen);
-            ComputeOperation(BlkLen, K, Data, &per_gemm_quant_a_workspace, RangeStartM, RangeCountM, RangeStartN, RangeCountN, BackendKernelSelectorConfig);
+            ComputeOperation(
+                BlkLen, K, &data, &per_gemm_quant_a_workspace, RangeStartM, RangeCountM, RangeStartN, RangeCountN,
+                BackendKernelSelectorConfig);
         } else if (Variant == SQ8BitGemmVariant_CompInt8 && GetMlasPlatform().QNBitGemmDispatch->SQ8BitGemmKernel_BlkSum_CompInt8 != nullptr) {
             PackedQuantBDataStruct<T, 8> packed_quant_b(const_cast<void*>(Data->QuantBDataWorkspace), N, BlockCountK, BlkLen, GetMlasPlatform().ArmNeonIsQuantActivationsUnsigned);
             const_cast<MLAS_QNBIT_GEMM_DATA_PARAMS<T>*>(Data)->PackedQuantBData = packed_quant_b.PackedQuantBData;

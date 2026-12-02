@@ -226,7 +226,7 @@ accumulate_blklen32_r1c1blk2_zp_is_8_no_bc_avx2(
 #endif
 }
 
-template <bool HasZeroPoint, bool vnni>
+template <bool HasZeroPoint, bool vnni, bool ExternalScale = false>
 MLAS_FORCEINLINE void
 Q4Int8GemmM1C4BlkLen32Avx2(
     const std::byte* QuantA,
@@ -264,7 +264,8 @@ Q4Int8GemmM1C4BlkLen32Avx2(
     const size_t StrideQuantBData2 = 2 * MlasQNBitBlkDataSizeInBytes(BlkBitWidth4, BlkLen32);
     const size_t StrideQuantBData1 = 1 * MlasQNBitBlkDataSizeInBytes(BlkBitWidth4, BlkLen32);
     const size_t StrideQuantBScale2 = 2;
-    const size_t StrideQuantBScale1 = 1;
+    const size_t StrideQuantBScaleCol = ExternalScale ? BlockCountK : StrideQuantBScale2;
+    const size_t StrideQuantBScale1 = ExternalScale ? BlockCountK : 1;
     const size_t StrideQuantBZeroPoint = MlasQNBitZeroPointsForBlksSizeInBytes<BlkBitWidth4>(BlockCountK);
 
 
@@ -297,15 +298,15 @@ Q4Int8GemmM1C4BlkLen32Avx2(
             } else {
                 const __m256i bzp8 = _mm256_set1_epi8(8);
                 accumulate_blklen32_r1c1blk2_zp_is_8_avx2<vnni>(av_00_epi8, av_01_epi8, QuantBDataPtr, QuantAScalePtr, QuantBScalePtr, acc[0], low_mask, bzp8);
-                accumulate_blklen32_r1c1blk2_zp_is_8_avx2<vnni>(av_00_epi8, av_01_epi8, QuantBDataPtr + StrideQuantBData2, QuantAScalePtr, QuantBScalePtr + StrideQuantBScale2, acc[1], low_mask, bzp8);
-                accumulate_blklen32_r1c1blk2_zp_is_8_avx2<vnni>(av_00_epi8, av_01_epi8, QuantBDataPtr + 2 * StrideQuantBData2, QuantAScalePtr, QuantBScalePtr + 2 * StrideQuantBScale2, acc[2], low_mask, bzp8);
-                accumulate_blklen32_r1c1blk2_zp_is_8_avx2<vnni>(av_00_epi8, av_01_epi8, QuantBDataPtr + 3 * StrideQuantBData2, QuantAScalePtr, QuantBScalePtr + 3 * StrideQuantBScale2, acc[3], low_mask, bzp8);
+                accumulate_blklen32_r1c1blk2_zp_is_8_avx2<vnni>(av_00_epi8, av_01_epi8, QuantBDataPtr + StrideQuantBData2, QuantAScalePtr, QuantBScalePtr + StrideQuantBScaleCol, acc[1], low_mask, bzp8);
+                accumulate_blklen32_r1c1blk2_zp_is_8_avx2<vnni>(av_00_epi8, av_01_epi8, QuantBDataPtr + 2 * StrideQuantBData2, QuantAScalePtr, QuantBScalePtr + 2 * StrideQuantBScaleCol, acc[2], low_mask, bzp8);
+                accumulate_blklen32_r1c1blk2_zp_is_8_avx2<vnni>(av_00_epi8, av_01_epi8, QuantBDataPtr + 3 * StrideQuantBData2, QuantAScalePtr, QuantBScalePtr + 3 * StrideQuantBScaleCol, acc[3], low_mask, bzp8);
             }
             // increment block pointers
             QuantAPtr += BlkLen32 * PerAccuBlk2;
             QuantAScalePtr += PerAccuBlk2;
             QuantBDataPtr += BlkDataSizeInBytes16 * PerAccuBlk2 * NCols4;
-            QuantBScalePtr += PerAccuBlk2 * NCols4;
+            QuantBScalePtr += ExternalScale ? PerAccuBlk2 : PerAccuBlk2 * NCols4;
             if constexpr (HasZeroPoint) {
                 QuantBZeroPointPtr += 1;
             }
@@ -447,7 +448,7 @@ Q4Int8GemmM1C1BlkLen32Avx2(
     }
 }
 
-template <bool HasZeroPoint, bool vnni>
+template <bool HasZeroPoint, bool vnni, bool ExternalScale = false>
 MLAS_FORCEINLINE
 void
 MlasQ4Int8GemmM1KernelBlkLen32Avx2(
@@ -474,7 +475,7 @@ MlasQ4Int8GemmM1KernelBlkLen32Avx2(
     size_t multipleCols = CountN - remainingCols;
 
     if (multipleCols > 0) {
-        Q4Int8GemmM1C4BlkLen32Avx2<HasZeroPoint, vnni>(
+        Q4Int8GemmM1C4BlkLen32Avx2<HasZeroPoint, vnni, ExternalScale>(
             QuantA,
             QuantAScale,
             QuantBData,

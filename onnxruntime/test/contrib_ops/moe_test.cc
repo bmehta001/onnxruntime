@@ -6397,13 +6397,15 @@ static int ExpectedInt8QNBitPrepacks(int block_size) {
   return MlasIsQNBitGemmAvailable(8, static_cast<size_t>(block_size), SQNBIT_CompInt8) ? 4 : 0;
 }
 
-// Expected pre-packed input count for a 4-bit block-wise int8-activation run: the two expert
-// weights, plus the two scales initializers on x64, where every CompInt8 kernel reads the scales
-// copy in the packed weights so the originals are released. -1 (unchecked) elsewhere: there it
-// depends on the backend (e.g. KleidiAI folds the scales, the NEON kernel reads the originals).
+// Expected pre-packed input count for a 4-bit block-wise int8-activation run. External-scale
+// kernels keep the two scale initializers available at compute time; other x64 kernels fold them
+// into the packed weights. -1 (unchecked) on other architectures because packing is backend-specific.
 static int ExpectedInt4Int8ActivationPrepacks() {
 #if defined(_M_AMD64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
-  return MlasIsQNBitGemmAvailable(4, 32, SQNBIT_CompInt8) ? 4 : -1;
+  if (!MlasIsQNBitGemmAvailable(4, 32, SQNBIT_CompInt8)) {
+    return -1;
+  }
+  return MlasQNBitGemmScalesAreExternal(4, 32, SQNBIT_CompInt8, false) ? 2 : 4;
 #else
   return -1;
 #endif
@@ -6435,24 +6437,22 @@ TEST(MoETest, QMoETest_CPU_Int4_BlockWise_SwiGLU_Int8Activations) {
 }
 
 TEST(MoETest, QMoETest_CPU_Int4_BlockWise_SwiGLU_Fp16_Int8Activations) {
-  // fp16 scales are converted to fp32 only for packing when the int8 kernels read them from the
-  // packed weights; the scales initializers are then released.
+  // fp16 scales are converted to fp32 and retained when the int8 kernels read them at compute time.
   QMoEBlockWiseCase c{5, 4, 128, 64, 32, 2, true, 4, false, 4};
   c.expected_prepacked = ExpectedInt4Int8ActivationPrepacks();
   RunQMoECpuBlockWiseSwiGLU<MLFloat16>(c, 0.05f);
 }
 
-TEST(MoETest, QMoETest_CPU_Int4_BlockWise_SwiGLU_ScalesReleasedOnlyForInt8) {
-  // The fp32-activation kernels read the original scales at compute time, so only the int8 path
-  // may release them (pre-pack count 4 instead of 2); both runs must still match the reference.
-  if (ExpectedInt4Int8ActivationPrepacks() < 0 || !MlasIsQNBitGemmAvailable(4, 32, SQNBIT_CompFp32)) {
-    GTEST_SKIP() << "scale release is only deterministic on x64 with both 4-bit QNBit compute types";
+TEST(MoETest, QMoETest_CPU_Int4_BlockWise_SwiGLU_ExternalScalesRemainAvailable) {
+  if (!MlasQNBitGemmScalesAreExternal(4, 32, SQNBIT_CompInt8, false) ||
+      !MlasIsQNBitGemmAvailable(4, 32, SQNBIT_CompFp32)) {
+    GTEST_SKIP() << "requires AVX2 external scales and both 4-bit QNBit compute types";
   }
   QMoEBlockWiseCase c{5, 4, 128, 64, 32, 2, true};
   c.expected_prepacked = 2;
   RunQMoECpuBlockWiseSwiGLU<float>(c, 0.01f);
   c.min_accuracy_level = "4";
-  c.expected_prepacked = 4;
+  c.expected_prepacked = 2;
   RunQMoECpuBlockWiseSwiGLU<float>(c, 0.05f);
 }
 

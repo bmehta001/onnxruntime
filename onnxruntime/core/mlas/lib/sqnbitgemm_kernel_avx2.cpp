@@ -416,7 +416,7 @@ Q4BitBlkDequantBForSgemm_CompFp32_avx2(
     }
 }
 
-template<bool vnni>
+template<bool vnni, bool ExternalScale = false>
 MLAS_FORCEINLINE
 void
 SQ4BitGemmKernel_CompInt8_avx2(
@@ -449,7 +449,7 @@ SQ4BitGemmKernel_CompInt8_avx2(
             ldc
         );
     } else if (BlkLen == 32) {
-        MlasQ4Int8GemmKernelBlkLen32Avx2<vnni>(
+        MlasQ4Int8GemmKernelBlkLen32Avx2<vnni, ExternalScale>(
               QuantA,
               QuantAScale,
               QuantBData,
@@ -479,7 +479,7 @@ SQ4BitGemmKernel_CompInt8_avx2(
     }
 }
 
-template<bool vnni>
+template<bool vnni, bool ExternalScale = false>
 MLAS_FORCEINLINE
 void
 SQ4BitGemmM1Kernel_CompInt8_avx2(
@@ -499,6 +499,7 @@ SQ4BitGemmM1Kernel_CompInt8_avx2(
     // BlkLen < 32 is not implemented here. Callers must route it to the general
     // (block sum based) kernel instead, otherwise C would be left uninitialized.
     assert(BlkLen >= 32);
+    assert(!ExternalScale || BlkLen == 32);
 
     if (QuantBZeroPoint) {
         if (BlkLen == 32) {
@@ -529,7 +530,7 @@ SQ4BitGemmM1Kernel_CompInt8_avx2(
         }
     } else {
         if (BlkLen == 32) {
-            MlasQ4Int8GemmM1KernelBlkLen32Avx2<false, vnni>(
+            MlasQ4Int8GemmM1KernelBlkLen32Avx2<false, vnni, ExternalScale>(
                 QuantA,
                 QuantAScale,
                 QuantBData,
@@ -601,7 +602,9 @@ NegScaleTimesSymmetricZp(__m256 scale)
 }
 
 static const float*
-DeriveSymmetricQ4BlkSum_avx2(size_t BlkLen, const float* QuantBScale, size_t CountN, size_t BlockCountK)
+DeriveSymmetricQ4BlkSum_avx2(
+    size_t BlkLen, const float* QuantBScale, size_t CountN, size_t BlockCountK, bool ExternalScale = false
+)
 {
     assert(BlkLen >= 32);
 
@@ -613,6 +616,16 @@ DeriveSymmetricQ4BlkSum_avx2(size_t BlkLen, const float* QuantBScale, size_t Cou
         blk_sum.resize(size);
     }
     float* dst = static_cast<float*>(MlasAlignAddress(blk_sum.data(), Alignment));
+    if (ExternalScale) {
+        for (size_t n = 0; n < CountN; ++n) {
+            const float* src = QuantBScale + n * BlockCountK;
+            float* dst_col = dst + (n / 16) * BlockCountK * 16 + (n % 16);
+            for (size_t k = 0; k < BlockCountK; ++k) {
+                dst_col[k * 16] = -src[k] * 8.0f;
+            }
+        }
+        return dst;
+    }
 
     // Packed scale layout (ComputePackBlkSum): each full group of 4 columns is interleaved by block, the
     // trailing CountN % 4 columns are stored row-major. BlkLen 32 uses SubBlkLen 64, which interleaves
@@ -753,6 +766,91 @@ SQ4BitGemmKernel_BlkSum_CompInt8_avx2(
         RowsRemaining -= RowsHandled;
     }
     return CountM;
+}
+
+static size_t
+SQ4BitGemmKernel_BlkSum_CompInt8_ExternalScale_avx2(
+    const size_t BlkLen,
+    const std::byte* QuantA,
+    const float* QuantAScale,
+    const std::byte* QuantBData,
+    const float* QuantBScale,
+    const std::byte* QuantBZeroPoint,
+    float* C,
+    size_t CountM,
+    size_t CountN,
+    size_t CountK,
+    size_t BlockCountK,
+    const float* Bias,
+    size_t ldc,
+    const float* ABlockSum,
+    const float* QuantBBlkSum
+)
+{
+    assert(BlkLen >= 32);
+    assert(QuantBZeroPoint == nullptr);
+    assert(QuantBBlkSum == nullptr);
+
+    if (BlkLen == 32) {
+        if (CountM == 1) {
+            SQ4BitGemmM1Kernel_CompInt8_avx2<false, true>(
+                BlkLen, QuantA, QuantAScale, QuantBData, QuantBScale, QuantBZeroPoint, C, CountN, CountK, BlockCountK,
+                Bias
+            );
+            return CountM;
+        }
+
+        SQ4BitGemmKernel_CompInt8_avx2<false, true>(
+            BlkLen, QuantA, QuantAScale, QuantBData, QuantBScale, C, CountM, CountN, CountK, BlockCountK, Bias, ldc
+        );
+        const float* b_blk_sum = DeriveSymmetricQ4BlkSum_avx2(BlkLen, QuantBScale, CountN, BlockCountK, true);
+
+        float* c_blk = C;
+        size_t rows_remaining = CountM;
+        const float* a_blksum_row = ABlockSum;
+        while (rows_remaining > 0) {
+            const auto rows_handled = GetMlasPlatform().GemmFloatKernel(
+                a_blksum_row, b_blk_sum, c_blk, BlockCountK, rows_remaining, CountN, BlockCountK, ldc, 1.f, false
+            );
+
+            c_blk += ldc * rows_handled;
+            a_blksum_row += BlockCountK * rows_handled;
+            rows_remaining -= rows_handled;
+        }
+        return CountM;
+    }
+
+    thread_local std::vector<float> packed_scale;
+    packed_scale.resize(CountN * BlockCountK);
+    constexpr size_t sub_blk_len = 64;
+    const int blks_per_sub = BlkLen < sub_blk_len ? static_cast<int>(sub_blk_len / BlkLen) : 0;
+    for (size_t n = 0; n < CountN; ++n) {
+        for (size_t k_blk = 0; k_blk < BlockCountK; ++k_blk) {
+            const size_t scale_offset =
+                BlkLen >= sub_blk_len
+                    ? GetContinueLayoutOffsetSubBlk(CountN, n, BlockCountK, k_blk)
+                    : GetContinueLayoutOffsetBlkInSubBlk(CountN, n, BlockCountK, k_blk, blks_per_sub);
+            packed_scale[scale_offset] = QuantBScale[n * BlockCountK + k_blk];
+        }
+    }
+
+    return SQ4BitGemmKernel_BlkSum_CompInt8_avx2(
+        BlkLen,
+        QuantA,
+        QuantAScale,
+        QuantBData,
+        packed_scale.data(),
+        QuantBZeroPoint,
+        C,
+        CountM,
+        CountN,
+        CountK,
+        BlockCountK,
+        Bias,
+        ldc,
+        ABlockSum,
+        QuantBBlkSum
+    );
 }
 
 template<bool vnni>
@@ -1703,6 +1801,7 @@ const MLAS_QNBIT_GEMM_DISPATCH MlasSQNBitGemmDispatchAvx2 = []() {
     d.SQ4BitBlkDequantBForSgemm_CompFp32 = Q4BitBlkDequantBForSgemm_CompFp32_avx2;
 
     d.SQ4BitGemmKernel_BlkSum_CompInt8 = SQ4BitGemmKernel_BlkSum_CompInt8_avx2;
+    d.SQ4BitGemmKernel_BlkSum_CompInt8_ExternalScale = SQ4BitGemmKernel_BlkSum_CompInt8_ExternalScale_avx2;
     // This TU is compiled without -mavxvnni so the auto-vectorizer cannot
     // emit AVX-VNNI instructions here.  The pure-AVX2 int8 kernel is safe on
     // all AVX2-capable CPUs.  On VNNI-capable CPUs the

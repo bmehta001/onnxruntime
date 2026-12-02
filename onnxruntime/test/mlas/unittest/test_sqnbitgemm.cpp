@@ -39,6 +39,30 @@ static constexpr const char* ComputeTypeName(MLAS_QNBIT_GEMM_COMPUTE_TYPE Comput
   }
 }
 
+TEST(SQNBitGemmExternalScale, SymmetricQ4DoesNotStoreScaleCopy) {
+  constexpr size_t BlkBitWidth = 4;
+  constexpr size_t BlkLen = 32;
+  constexpr size_t N = 64;
+  constexpr size_t K = 4096;
+  constexpr bool HasZeroPoint = false;
+
+  if (!MlasQNBitGemmScalesAreExternal(BlkBitWidth, BlkLen, SQNBIT_CompInt8, HasZeroPoint)) {
+    GTEST_SKIP() << "The selected Q4 CompInt8 kernel does not use external scales.";
+  }
+  EXPECT_FALSE(MlasQNBitGemmScalesAreExternal(BlkBitWidth, BlkLen, SQNBIT_CompInt8, true));
+  EXPECT_FALSE(MlasQNBitGemmScalesAreExternal(8, BlkLen, SQNBIT_CompInt8, false));
+  EXPECT_FALSE(MlasQNBitGemmScalesAreExternal(BlkBitWidth, 16, SQNBIT_CompInt8, false));
+
+  const size_t BlockCountK = K / BlkLen;
+  const size_t ScaleSize = N * BlockCountK * sizeof(float);
+  const size_t QuantBDataSize = N * BlockCountK * (BlkLen * BlkBitWidth / 8);
+  const size_t PackedSize = MlasQNBitGemmPackQuantBDataSize(
+      N, K, BlkBitWidth, BlkLen, HasZeroPoint, SQNBIT_CompInt8, nullptr);
+
+  ASSERT_GT(PackedSize, QuantBDataSize);
+  EXPECT_LT(PackedSize - QuantBDataSize, ScaleSize);
+}
+
 /**
  * @brief Test class for n-bit int block quantized GEMM
  *        Note: only 2-D matmul supported for now
