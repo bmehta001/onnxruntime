@@ -1948,6 +1948,64 @@ TEST(ResizeOpTest, ResizeOpCubicDownSampleTest_exclude_outside) {
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", ExcludeTrtOnA100());
 }
 
+// Multiple batches/channels with enough output to use the thread pool, combined with exclude_outside and
+// extrapolation on both axes. Expected values are from the ONNX reference implementation.
+TEST(ResizeOpTest, ResizeOpCubic_MultiPlaneCropAndResizeExcludeOutsideExtrapolation) {
+  OpTester test("Resize", 19);
+  std::vector<float> roi{0.0f, 0.0f, -0.2f, -0.1f, 1.0f, 1.0f, 1.15f, 1.1f};
+  std::vector<int64_t> sizes{2, 2, 6, 7};
+
+  test.AddAttribute("mode", "cubic");
+  test.AddAttribute("coordinate_transformation_mode", "tf_crop_and_resize");
+  test.AddAttribute("exclude_outside", static_cast<int64_t>(1));
+  test.AddAttribute("extrapolation_value", 10.0f);
+
+  std::vector<float> X = {
+      0.0f, 0.37f, 0.74f, 1.11f, 1.48f, 1.85f, 2.22f, 2.59f, 2.96f, 3.33f, 3.7f, 4.07f, 4.44f, 4.81f, 0.18f, 0.55f,
+      0.92f, 1.29f, 1.66f, 2.03f, 2.4f, 2.77f, 3.14f, 3.51f, 3.88f, 4.25f, 4.62f, 4.99f, 0.36f, 0.73f, 1.1f, 1.47f,
+      1.84f, 2.21f, 2.58f, 2.95f, 3.32f, 3.69f, 4.06f, 4.43f, 4.8f, 0.17f, 0.54f, 0.91f, 1.28f, 1.65f, 2.02f, 2.39f,
+      2.76f, 3.13f, 3.5f, 3.87f, 4.24f, 4.61f, 4.98f, 0.35f, 0.72f, 1.09f, 1.46f, 1.83f, 2.2f, 2.57f, 2.94f, 3.31f};
+
+  test.AddInput<float>("X", {2, 2, 4, 4}, X);
+  test.AddInput<float>("roi", {8}, roi);
+  test.AddInput<float>("", {0}, {});
+  test.AddInput<int64_t>("sizes", {4}, sizes, true);
+
+  std::vector<float> Y = {
+      10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f,
+      10.0f, 0.29259f, 0.530413f, 0.770357f, 1.0103f, 1.24812f, 10.0f,
+      10.0f, 1.60069f, 1.83849f, 2.07926f, 2.32003f, 2.55782f, 10.0f,
+      10.0f, 2.69803f, 2.92804f, 3.41407f, 3.9001f, 4.13012f, 10.0f,
+      10.0f, 4.28878f, 4.588f, 2.89372f, 1.19945f, 1.49866f, 10.0f,
+      10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f,
+
+      10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f,
+      10.0f, 1.21259f, 1.45041f, 1.69036f, 1.9303f, 2.16812f, 10.0f,
+      10.0f, 2.52223f, 2.76005f, 2.99999f, 3.23994f, 3.47776f, 10.0f,
+      10.0f, 4.07589f, 4.31371f, 4.55366f, 4.7936f, 5.03143f, 10.0f,
+      10.0f, 1.61003f, 1.84785f, 2.0878f, 2.32774f, 2.56556f, 10.0f,
+      10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f,
+
+      10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f,
+      10.0f, 2.16248f, 2.47888f, 2.74046f, 2.96926f, 3.20708f, 10.0f,
+      10.0f, 3.42264f, 3.60897f, 3.83474f, 4.08199f, 4.31981f, 10.0f,
+      10.0f, 3.8134f, 0.942956f, 0.326932f, 1.00802f, 1.24585f, 10.0f,
+      10.0f, 2.07061f, 1.1008f, 1.00819f, 1.41953f, 1.65735f, 10.0f,
+      10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f,
+
+      10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f,
+      10.0f, 3.17154f, 3.40937f, 3.73982f, 3.80415f, 3.40423f, 10.0f,
+      10.0f, 4.28428f, 4.5221f, 5.23038f, 4.56161f, 1.49962f, 10.0f,
+      10.0f, 1.21031f, 1.44814f, 1.76529f, 1.85542f, 1.54926f, 10.0f,
+      10.0f, 1.62181f, 1.85964f, 2.07333f, 2.36422f, 2.78704f, 10.0f,
+      10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f};
+
+  test.AddOutput<float>("Y", {2, 2, 6, 7}, Y);
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.emplace_back(DefaultCpuExecutionProvider());
+  test.ConfigEps(std::move(execution_providers)).RunWithConfig();
+}
+
 TEST(ResizeOpTest, ResizeOpCubicDownSampleTest_coeff) {
   OpTester test("Resize", 13);
   std::vector<float> scales{1.0f, 1.0f, 0.8f, 0.8f};
