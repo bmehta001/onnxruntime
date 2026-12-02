@@ -20,12 +20,13 @@ void CumSumImpl(
     bool exclusive,
     bool reverse);
 
-Status CumSumInt64Impl(
+template <typename T>
+Status CumSumBlockImpl(
     cudaStream_t stream,
-    const int64_t* input_data,
+    const T* input_data,
     const fast_divmod& input_dim_along_axis,
     const fast_divmod& input_stride_along_axis,
-    int64_t* output_data,
+    T* output_data,
     int64_t output_size,
     bool exclusive,
     bool reverse,

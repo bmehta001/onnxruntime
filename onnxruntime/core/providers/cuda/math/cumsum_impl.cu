@@ -7,11 +7,14 @@
 
 #include "cumsum_impl.h"
 
+#include <type_traits>
+
 namespace onnxruntime {
 namespace cuda {
 
 constexpr int kCumSumBlockSize = 256;
-constexpr int kCumSumBlockMinWidth = 4;
+constexpr int kCumSumInt64BlockMinWidth = 4;
+constexpr int kCumSum32BlockMinWidth = 128;
 
 template <typename T>
 __global__ void _CumSumKernel(
@@ -72,17 +75,17 @@ __global__ void _CumSumKernel(
   output_data[indices_index] = sum;
 }
 
-template <int BlockSize>
-__global__ void _CumSumInt64BlockKernel(
-    const int64_t* input_data,
-    int64_t* output_data,
+template <typename T, int BlockSize>
+__global__ void _CumSumBlockKernel(
+    const T* input_data,
+    T* output_data,
     const int width,
     const int inner,
     const bool exclusive,
     const bool reverse) {
-  using BlockScan = cub::BlockScan<uint64_t, BlockSize>;
+  using BlockScan = cub::BlockScan<T, BlockSize>;
   __shared__ typename BlockScan::TempStorage temp_storage;
-  __shared__ uint64_t running_total;
+  __shared__ T running_total;
 
   const int64_t lane = blockIdx.x;
   const int64_t outer = lane / inner;
@@ -100,15 +103,25 @@ __global__ void _CumSumInt64BlockKernel(
     const int64_t axis_index = reverse ? width - 1 - axis_offset : axis_offset;
     const int64_t input_index =
         is_valid ? (outer * width + axis_index) * inner + inner_index : 0;
-    const uint64_t value = is_valid ? static_cast<uint64_t>(input_data[input_index]) : 0;
+    const T value = is_valid ? input_data[input_index] : T{0};
 
-    uint64_t prefix = 0;
-    uint64_t aggregate = 0;
-    BlockScan(temp_storage).InclusiveSum(value, prefix, aggregate);
+    T prefix;
+    T aggregate;
+    if constexpr (std::is_floating_point_v<T>) {
+      if (exclusive) {
+        BlockScan(temp_storage).ExclusiveSum(value, prefix, aggregate);
+      } else {
+        BlockScan(temp_storage).InclusiveSum(value, prefix, aggregate);
+      }
+    } else {
+      BlockScan(temp_storage).InclusiveSum(value, prefix, aggregate);
+      if (exclusive) {
+        prefix -= value;
+      }
+    }
 
     if (is_valid) {
-      reinterpret_cast<uint64_t*>(output_data)[input_index] =
-          running_total + prefix - (exclusive ? value : 0);
+      output_data[input_index] = running_total + prefix;
     }
     __syncthreads();
     if (tid == 0) {
@@ -141,12 +154,13 @@ void CumSumImpl(
   }
 }
 
-Status CumSumInt64Impl(
+template <typename T>
+Status CumSumBlockImpl(
     cudaStream_t stream,
-    const int64_t* input_data,
+    const T* input_data,
     const fast_divmod& input_dim_along_axis,
     const fast_divmod& input_stride_along_axis,
-    int64_t* output_data,
+    T* output_data,
     int64_t output_size,
     bool exclusive,
     bool reverse,
@@ -158,30 +172,39 @@ Status CumSumInt64Impl(
   const int width = input_dim_along_axis.d_;
   ORT_RETURN_IF_NOT(width > 0, "CumSum scan axis must have positive length when output is non-empty.");
   const int64_t lanes = output_size / width;
+  const int inner = input_stride_along_axis.d_;
 
-  // The generic kernel recomputes every prefix independently. For low-lane scans, use one
-  // cooperative block per lane to perform linear rather than quadratic work along the axis.
-  if (width >= kCumSumBlockMinWidth && lanes <= multiprocessor_count) {
-    _CumSumInt64BlockKernel<kCumSumBlockSize><<<static_cast<int>(lanes), kCumSumBlockSize, 0, stream>>>(
-        input_data,
-        output_data,
+  // For shorter 32-bit scans, limit the block path to narrow strides or low lane counts.
+  const bool use_block_scan = std::is_same_v<T, int64_t>
+                                  ? width >= kCumSumInt64BlockMinWidth && lanes <= multiprocessor_count
+                                  : width >= kCumSumBlockSize ||
+                                        (width >= kCumSum32BlockMinWidth &&
+                                         (inner <= 4 || lanes <= multiprocessor_count));
+  if (use_block_scan) {
+    // Signed integer sums wrap modulo 2^N; use the corresponding unsigned storage type for the scan.
+    using ScanType = std::conditional_t<std::is_same_v<T, int64_t>, uint64_t,
+                                        std::conditional_t<std::is_same_v<T, int32_t>, uint32_t, T>>;
+    _CumSumBlockKernel<ScanType, kCumSumBlockSize><<<static_cast<int>(lanes), kCumSumBlockSize, 0, stream>>>(
+        reinterpret_cast<const ScanType*>(input_data),
+        reinterpret_cast<ScanType*>(output_data),
         width,
-        input_stride_along_axis.d_,
+        inner,
         exclusive,
         reverse);
     return CUDA_CALL(cudaGetLastError());
   }
 
-  CumSumImpl<int64_t>(stream,
-                      input_data,
-                      input_dim_along_axis,
-                      input_stride_along_axis,
-                      output_data,
-                      output_size,
-                      exclusive,
-                      reverse);
+  CumSumImpl(stream, input_data, input_dim_along_axis, input_stride_along_axis, output_data,
+             output_size, exclusive, reverse);
   return CUDA_CALL(cudaGetLastError());
 }
+
+template Status CumSumBlockImpl<float>(cudaStream_t, const float*, const fast_divmod&, const fast_divmod&,
+                                       float*, int64_t, bool, bool, int);
+template Status CumSumBlockImpl<int32_t>(cudaStream_t, const int32_t*, const fast_divmod&, const fast_divmod&,
+                                         int32_t*, int64_t, bool, bool, int);
+template Status CumSumBlockImpl<int64_t>(cudaStream_t, const int64_t*, const fast_divmod&, const fast_divmod&,
+                                         int64_t*, int64_t, bool, bool, int);
 
 template void CumSumImpl<int32_t>(
     cudaStream_t stream,

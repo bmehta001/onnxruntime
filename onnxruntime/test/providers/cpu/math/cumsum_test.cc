@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "gtest/gtest.h"
+#include <limits>
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
@@ -19,6 +20,26 @@ void RunEmptyAxisFailureTest(std::vector<std::unique_ptr<IExecutionProvider>> ex
   test.AddOutput<float>("y", {5}, {1., 3., 6., 10., 15.});
 
   test.Run(OpTester::ExpectResult::kExpectFailure, "", {}, nullptr, &execution_providers);
+}
+
+template <typename T>
+void RunCudaBlockScanTest(const std::vector<int64_t>& shape, const std::vector<T>& input,
+                          const std::vector<T>& expected, bool exclusive, bool reverse) {
+  OpTester test("CumSum", 14, kOnnxDomain);
+  test.AddAttribute<int64_t>("exclusive", exclusive);
+  test.AddAttribute<int64_t>("reverse", reverse);
+  test.AddInput<T>("x", shape, input);
+  test.AddInput<int64_t>("axis", {}, {-2});
+  test.AddOutput<T>("y", shape, expected);
+  if constexpr (std::is_same_v<T, float>) {
+    test.SetOutputAbsErr("y", 1e-5f);
+  }
+
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(session_options)
+      .ConfigEp(DefaultCudaExecutionProvider())
+      .RunWithConfig();
 }
 
 void RunCudaInt64Test(int64_t outer, int64_t width, int64_t inner) {
@@ -302,6 +323,56 @@ TEST(CumSumTest, _1DTestInt64) {
   test.AddInput<int32_t>("axis", {}, {0});
   test.AddOutput<int64_t>("y", {5}, {1, 3, 6, 10, 15});
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+}
+
+TEST(CumSumTest, CudaFloatBlockScanFractionalExclusive) {
+  if (!DefaultCudaExecutionProvider()) {
+    GTEST_SKIP() << "CUDA execution provider is not available";
+  }
+
+  constexpr int64_t width = 521;
+  constexpr int64_t inner = 3;
+  std::vector<float> input(width * inner);
+  for (int64_t i = 0; i < width * inner; ++i) {
+    input[i] = static_cast<float>(i % 31 - 15) / 97.0f;
+  }
+
+  // The first exclusive prefix must not include the infinity, even across a tile boundary.
+  input[(width - 1) * inner] = std::numeric_limits<float>::infinity();
+  for (bool reverse : {false, true}) {
+    std::vector<float> expected(input.size());
+    for (int64_t lane = 0; lane < inner; ++lane) {
+      double sum = 0;
+      for (int64_t step = 0; step < width; ++step) {
+        const int64_t index = (reverse ? width - 1 - step : step) * inner + lane;
+        expected[index] = static_cast<float>(sum);
+        sum += input[index];
+      }
+    }
+
+    RunCudaBlockScanTest<float>({width, inner}, input, expected, true, reverse);
+  }
+}
+
+TEST(CumSumTest, CudaInt32BlockScanWrapsAcrossTiles) {
+  if (!DefaultCudaExecutionProvider()) {
+    GTEST_SKIP() << "CUDA execution provider is not available";
+  }
+
+  constexpr int64_t width = 513;
+  constexpr int64_t inner = 32;
+  constexpr auto max = std::numeric_limits<int32_t>::max();
+  constexpr auto min = std::numeric_limits<int32_t>::min();
+  constexpr int32_t values[] = {max, 1, -1, min, 1};
+  constexpr int32_t prefixes[] = {max, min, max, -1, 0};
+  std::vector<int32_t> input(width * inner);
+  std::vector<int32_t> expected(width * inner);
+  for (int64_t i = 0; i < width * inner; ++i) {
+    const int64_t step = i / inner;
+    input[i] = values[step % 5];
+    expected[i] = prefixes[step % 5];
+  }
+  RunCudaBlockScanTest<int32_t>({width, inner}, input, expected, false, false);
 }
 
 TEST(CumSumTest, CudaInt64BlockScanMultiTile) {

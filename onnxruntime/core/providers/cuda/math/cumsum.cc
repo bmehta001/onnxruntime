@@ -104,14 +104,14 @@ Status CumSum::ComputeInternal(OpKernelContext* ctx) const {
   fast_divmod fast_divmod_input_dim_along_axis(static_cast<int>(input_dims[axis]));
   fast_divmod fast_divmod_input_stride_along_axis(static_cast<int>(input_stride_along_axis));
 
+  const auto compute_block_scan = [&]<typename T>() {
+    return CumSumBlockImpl(Stream(ctx), input->Data<T>(), fast_divmod_input_dim_along_axis,
+                           fast_divmod_input_stride_along_axis, output.MutableData<T>(),
+                           output_shape.Size(), exclusive_, reverse_, GetDeviceProp().multiProcessorCount);
+  };
+
   if (input->IsDataType<float>()) {
-    CumSumImpl(Stream(ctx), reinterpret_cast<const typename ToCudaType<float>::MappedType*>(input->Data<float>()),
-               fast_divmod_input_dim_along_axis,
-               fast_divmod_input_stride_along_axis,
-               reinterpret_cast<typename ToCudaType<float>::MappedType*>(output.MutableData<float>()),
-               output_shape.Size(),
-               exclusive_,
-               reverse_);
+    return compute_block_scan.template operator()<float>();
   } else if (input->IsDataType<double>()) {
     CumSumImpl(Stream(ctx), reinterpret_cast<const typename ToCudaType<double>::MappedType*>(input->Data<double>()),
                fast_divmod_input_dim_along_axis,
@@ -121,24 +121,9 @@ Status CumSum::ComputeInternal(OpKernelContext* ctx) const {
                exclusive_,
                reverse_);
   } else if (input->IsDataType<int32_t>()) {
-    CumSumImpl(Stream(ctx), reinterpret_cast<const typename ToCudaType<int32_t>::MappedType*>(input->Data<int32_t>()),
-               fast_divmod_input_dim_along_axis,
-               fast_divmod_input_stride_along_axis,
-               reinterpret_cast<typename ToCudaType<int32_t>::MappedType*>(output.MutableData<int32_t>()),
-               output_shape.Size(),
-               exclusive_,
-               reverse_);
+    return compute_block_scan.template operator()<int32_t>();
   } else if (input->IsDataType<int64_t>()) {
-    ORT_RETURN_IF_ERROR(CumSumInt64Impl(
-        Stream(ctx),
-        reinterpret_cast<const typename ToCudaType<int64_t>::MappedType*>(input->Data<int64_t>()),
-        fast_divmod_input_dim_along_axis,
-        fast_divmod_input_stride_along_axis,
-        reinterpret_cast<typename ToCudaType<int64_t>::MappedType*>(output.MutableData<int64_t>()),
-        output_shape.Size(),
-        exclusive_,
-        reverse_,
-        GetDeviceProp().multiProcessorCount));
+    return compute_block_scan.template operator()<int64_t>();
   } else if (input->IsDataType<uint32_t>()) {
     CumSumImpl(Stream(ctx), reinterpret_cast<const typename ToCudaType<uint32_t>::MappedType*>(input->Data<uint32_t>()),
                fast_divmod_input_dim_along_axis,
