@@ -4,8 +4,11 @@
 #include "core/optimizer/skip_layer_norm_fusion.h"
 #include "core/graph/contrib_ops/contrib_defs.h"
 #include "core/graph/graph_utils.h"
+#include "core/optimizer/utils.h"
 #include "float.h"
+#include <cmath>
 #include <deque>
+#include <limits>
 
 using namespace ONNX_NAMESPACE;
 using namespace onnxruntime::common;
@@ -333,6 +336,137 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
     modified = true;
   }
 
+  return Status::OK();
+}
+
+Status SkipSimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
+                                                const logging::Logger& logger) const {
+  GraphViewer graph_viewer(graph);
+  for (const auto node_index : graph_viewer.GetNodesInTopologicalOrder()) {
+    Node* norm = graph.GetNode(node_index);
+    if (norm == nullptr) continue;
+    ORT_RETURN_IF_ERROR(Recurse(*norm, modified, graph_level, logger));
+
+    if (!graph_utils::IsSupportedOptypeVersionAndDomain(*norm, "SimplifiedLayerNormalization", {1}) ||
+        norm->GetExecutionProviderType() != kCudaExecutionProvider ||
+        !graph_utils::IsSupportedProvider(*norm, GetCompatibleExecutionProviders())) {
+      continue;
+    }
+
+    const auto& norm_output_defs = norm->MutableOutputDefs();
+    const auto* axis = graph_utils::GetNodeAttribute(*norm, "axis");
+    const auto* stash_type = graph_utils::GetNodeAttribute(*norm, "stash_type");
+    if ((axis != nullptr && axis->i() != -1 && axis->i() != 2) ||
+        (stash_type != nullptr && stash_type->i() != TensorProto_DataType_FLOAT) ||
+        norm->InputDefs().size() != 2 || norm_output_defs.empty()) {
+      continue;
+    }
+    // The CUDA skip kernel does not produce normalization statistics.
+    if (std::any_of(norm_output_defs.begin() + 1, norm_output_defs.end(),
+                    [](const NodeArg* output) { return output->Exists(); })) {
+      continue;
+    }
+
+    const Node* add_input = graph_utils::GetInputNode(*norm, 0);
+    if (add_input == nullptr ||
+        !graph_utils::IsSupportedOptypeVersionAndDomain(*add_input, "Add", {7, 13, 14}) ||
+        add_input->GetExecutionProviderType() != kCudaExecutionProvider) {
+      continue;
+    }
+    Node& add = *graph.GetNode(add_input->Index());
+    NodeArg* input = add.MutableInputDefs()[0];
+    NodeArg* skip = add.MutableInputDefs()[1];
+    NodeArg* scale = norm->MutableInputDefs()[1];
+    const auto* type = input->Type();
+    // The CUDA skip kernel multiplies by scale before inverse RMS. For wide-exponent types that
+    // intermediate can overflow even when the unfused result is finite.
+    if (type == nullptr || *type != "tensor(float16)" ||
+        skip->Type() != type || scale->Type() != type || norm->OutputDefs()[0]->Type() != type) {
+      continue;
+    }
+
+    // Start with concrete equal shapes: Add broadcasting and unproven dynamic dimensions are unsafe here.
+    if (!optimizer_utils::IsShapeKnownOnAllDims(*input, 3) ||
+        !optimizer_utils::IsShapeKnownOnAllDims(*skip, 3) ||
+        !optimizer_utils::CompareShape(*input->Shape(), *skip->Shape()) ||
+        !optimizer_utils::IsShapeKnownOnAllDims(*scale, 1) ||
+        input->Shape()->dim(2).dim_value() <= 0 ||
+        input->Shape()->dim(2).dim_value() != scale->Shape()->dim(0).dim_value()) {
+      continue;
+    }
+    // The existing CUDA skip kernel uses 32-bit element offsets.
+    int64_t element_count = 1;
+    bool indexable = true;
+    for (const auto& dim : input->Shape()->dim()) {
+      if (dim.dim_value() < 0 || dim.dim_value() > std::numeric_limits<int32_t>::max() ||
+          (dim.dim_value() != 0 && element_count > std::numeric_limits<int32_t>::max() / dim.dim_value())) {
+        indexable = false;
+        break;
+      }
+      element_count *= dim.dim_value();
+    }
+    if (!indexable) continue;
+
+    const auto* epsilon_attr = graph_utils::GetNodeAttribute(*norm, "epsilon");
+    const float epsilon = epsilon_attr != nullptr ? epsilon_attr->f() : 1e-5f;
+    if (!std::isfinite(epsilon) || epsilon < 0.0f) continue;
+
+    const bool preserve_sum = graph.NodeProducesGraphOutput(add) || add.GetOutputEdgesCount() > 1;
+    if (preserve_sum) {
+      if (const Node* scale_input = graph_utils::GetInputNode(*norm, 1)) {
+        // A scale computed from the residual sum would become a dependency cycle.
+        const std::array scale_sources{scale_input};
+        bool scale_depends_on_sum = scale_input == &add;
+        graph.ReverseDFSFrom(scale_sources, {}, {}, {}, [&](const Node*, const Node* parent) {
+          scale_depends_on_sum |= parent == &add;
+          return scale_depends_on_sum;
+        });
+        if (scale_depends_on_sum) continue;
+      }
+    }
+
+    const auto add_inputs = graph_utils::GraphEdge::GetNodeInputEdges(add);
+    const auto norm_inputs = graph_utils::GraphEdge::GetNodeInputEdges(*norm);
+    const auto add_outputs = graph_utils::GraphEdge::GetNodeOutputEdges(add);
+    const auto norm_outputs = graph_utils::GraphEdge::GetNodeOutputEdges(*norm);
+    const std::array<NodeIndex, 2> source_nodes{add.Index(), norm->Index()};
+    InlinedVector<NodeArg*> outputs{norm->MutableOutputDefs()[0]};
+    if (preserve_sum) {
+      NodeArg* empty = &graph.GetOrCreateNodeArg("", nullptr);
+      // Sum is output 3, not either of the unsupported statistic outputs.
+      outputs.insert(outputs.end(), {empty, empty, add.MutableOutputDefs()[0]});
+    }
+    Node& fused = graph.AddNode(graph.GenerateNodeName("SkipSimplifiedLayerNormalization"),
+                                "SkipSimplifiedLayerNormalization", "fused CUDA residual RMS normalization",
+                                {input, skip, scale}, outputs, nullptr, kMSDomain);
+    fused.AddAttribute("epsilon", epsilon);
+    fused.SetExecutionProviderType(kCudaExecutionProvider);
+
+    graph_utils::RemoveNodeOutputEdges(graph, add);
+    graph_utils::RemoveNodeOutputEdges(graph, *norm);
+    graph.RemoveNode(source_nodes[0]);
+    graph.RemoveNode(source_nodes[1]);
+    for (const auto& edge : add_inputs) {
+      graph.AddEdge(edge.src_node, fused.Index(), edge.src_arg_index, edge.dst_arg_index);
+    }
+    for (const auto& edge : norm_inputs) {
+      if (edge.dst_arg_index == 1) {
+        graph.AddEdge(edge.src_node, fused.Index(), edge.src_arg_index, 2);
+      }
+    }
+    for (const auto& edge : norm_outputs) {
+      graph.AddEdge(fused.Index(), edge.dst_node, 0, edge.dst_arg_index);
+    }
+    if (preserve_sum) {
+      for (const auto& edge : add_outputs) {
+        if (edge.dst_node != source_nodes[1]) {
+          graph.AddEdge(fused.Index(), edge.dst_node, 3, edge.dst_arg_index);
+        }
+      }
+    }
+    graph.NotifyNodeReplacement(source_nodes, fused.Index());
+    modified = true;
+  }
   return Status::OK();
 }
 }  // namespace onnxruntime

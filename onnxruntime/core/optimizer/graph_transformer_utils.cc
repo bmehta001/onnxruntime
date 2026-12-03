@@ -396,6 +396,9 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
       transformers.emplace_back(std::make_unique<GeluFusion>(cpu_cuda_dml_webgpu_eps, level));
       transformers.emplace_back(std::make_unique<LayerNormFusion>(cpu_cuda_dml_webgpu_eps, level));
       transformers.emplace_back(std::make_unique<SimplifiedLayerNormFusion>(cpu_cuda_eps));
+      if (session_options.config_options.GetConfigOrDefault(kOrtSessionOptionsCudaEnableSkipRmsNormFusion, "0") == "1") {
+        transformers.emplace_back(std::make_unique<SkipSimplifiedLayerNormFusion>(cuda_eps));
+      }
       transformers.emplace_back(std::make_unique<AttentionFusion>(cpu_cuda_dml_eps));
       transformers.emplace_back(std::make_unique<EmbedLayerNormFusion>(cpu_cuda_dml_eps));
       transformers.emplace_back(std::make_unique<GatherSliceToSplitFusion>(cpu_cuda_eps));

@@ -24,6 +24,7 @@
 #include "core/optimizer/bias_skip_layer_norm_fusion.h"
 #include "core/optimizer/embed_layer_norm_fusion.h"
 #include "core/optimizer/group_query_attention_fusion.h"
+#include "core/optimizer/graph_transformer_utils.h"
 #include "core/optimizer/layer_norm_fusion.h"
 #include "core/optimizer/skip_layer_norm_fusion.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
@@ -32,6 +33,7 @@
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/optimizer/graph_transform_test_fixture.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/util/include/default_providers.h"
 #include "test/unittest_util/graph_transform_test_builder.h"
 
 using namespace std;
@@ -1655,6 +1657,332 @@ TEST_F(GraphTransformationTests, SkipLayerNormFusionCurrentOpsetTest) {
                                         std::make_unique<SkipLayerNormFusion>(),
                                         TransformerLevel::Level2, 1, nullptr, post_graph_checker,
                                         ModelOptions{kAllowReleasedOpsetsOnly, /*strict_shape_type_inference*/ false}));
+}
+
+namespace {
+
+struct SkipRmsOptions {
+  std::vector<int64_t> shape{2, 3, 8};
+  std::vector<int64_t> skip_shape{2, 3, 8};
+  std::vector<int64_t> scale_shape{8};
+  int64_t axis = -1;
+  int64_t stash_type = TensorProto_DataType_FLOAT;
+  float epsilon = 0.002f;
+  bool skip_first = false;
+  bool sum_graph_output = false;
+  bool sum_consumer = false;
+  bool produced_inputs = false;
+  bool scale_from_sum = false;
+  bool statistics = false;
+  const char* ep = kCudaExecutionProvider;
+};
+
+template <typename T, typename ScaleT = T>
+void BuildSkipRms(ModelTestBuilder& builder, const SkipRmsOptions& opts,
+                  std::string& sum_name, std::vector<std::string>& input_names) {
+  auto* input = builder.MakeInput<T>(opts.shape);
+  auto* skip = builder.MakeInput<T>(opts.skip_shape);
+  auto* scale = opts.scale_from_sum ? builder.MakeIntermediate() : builder.MakeInput<ScaleT>(opts.scale_shape);
+  if (opts.produced_inputs) {
+    auto produce = [&](NodeArg* source) {
+      auto* output = builder.MakeIntermediate();
+      builder.AddNode("Identity", {source}, {output});
+      return output;
+    };
+    input = produce(input);
+    skip = produce(skip);
+    if (!opts.scale_from_sum) scale = produce(scale);
+  }
+  auto* sum = opts.sum_graph_output ? builder.MakeOutput() : builder.MakeIntermediate();
+  auto* output = builder.MakeOutput();
+  sum_name = sum->Name();
+  input_names = opts.skip_first ? std::vector<std::string>{skip->Name(), input->Name(), scale->Name()}
+                                : std::vector<std::string>{input->Name(), skip->Name(), scale->Name()};
+  builder.AddNode("Add", opts.skip_first ? std::vector<NodeArg*>{skip, input} : std::vector<NodeArg*>{input, skip},
+                  {sum});
+  if (opts.scale_from_sum) {
+    auto& reduce = builder.AddNode("ReduceMean", {sum}, {scale});
+    reduce.AddAttribute("axes", std::vector<int64_t>{0, 1});
+    reduce.AddAttribute("keepdims", int64_t{0});
+  }
+  std::vector<NodeArg*> outputs{output};
+  if (opts.statistics) outputs.push_back(builder.MakeOutput());
+  auto& norm = builder.AddNode("SimplifiedLayerNormalization", {sum, scale}, outputs);
+  norm.AddAttribute("axis", opts.axis);
+  norm.AddAttribute("stash_type", opts.stash_type);
+  norm.AddAttribute("epsilon", opts.epsilon);
+  if (opts.sum_consumer) {
+    builder.AddNode("Relu", {sum}, {builder.MakeOutput()});
+  }
+  for (auto& node : builder.graph_.Nodes()) {
+    node.SetExecutionProviderType(opts.ep);
+  }
+}
+
+void RunSkipRmsGraphTest(const SkipRmsOptions& opts, bool expect_fused, const logging::Logger& logger,
+                         const std::function<void(ModelTestBuilder&, std::string&,
+                                                  std::vector<std::string>&)>& build) {
+  std::string sum_name;
+  std::vector<std::string> input_names;
+  auto checker = [&](Graph& graph) {
+    auto counts = CountOpsInGraph(graph);
+    TEST_RETURN_IF_NOT(counts["com.microsoft.SkipSimplifiedLayerNormalization"] == (expect_fused ? 1 : 0));
+    TEST_RETURN_IF_NOT(counts["SimplifiedLayerNormalization"] == (expect_fused ? 0 : 1));
+    TEST_RETURN_IF_NOT(counts["Add"] == (expect_fused ? 0 : 1));
+    if (expect_fused) {
+      for (const auto& node : graph.Nodes()) {
+        if (node.OpType() != "SkipSimplifiedLayerNormalization") continue;
+        TEST_RETURN_IF_NOT(node.GetExecutionProviderType() == kCudaExecutionProvider);
+        TEST_RETURN_IF_NOT(node.InputDefs().size() == 3);
+        for (size_t i = 0; i < input_names.size(); ++i) {
+          TEST_RETURN_IF_NOT(node.InputDefs()[i]->Name() == input_names[i]);
+        }
+        const bool preserve_sum = opts.sum_graph_output || opts.sum_consumer;
+        TEST_RETURN_IF_NOT(node.OutputDefs().size() == (preserve_sum ? 4u : 1u));
+        if (preserve_sum) {
+          TEST_RETURN_IF_NOT(!node.OutputDefs()[1]->Exists() && !node.OutputDefs()[2]->Exists());
+          TEST_RETURN_IF_NOT(node.OutputDefs()[3]->Name() == sum_name);
+          for (auto edge = node.OutputEdgesBegin(); edge != node.OutputEdgesEnd(); ++edge) {
+            if (edge->GetNode().OpType() == "Relu") TEST_RETURN_IF_NOT(edge->GetSrcArgIndex() == 3);
+          }
+        }
+        TEST_RETURN_IF_NOT(graph_utils::GetNodeAttribute(node, "epsilon")->f() == opts.epsilon);
+        if (opts.produced_inputs) TEST_RETURN_IF_NOT(node.GetInputEdgesCount() == 3);
+      }
+    }
+    return graph.Resolve();
+  };
+  auto builder = [&](ModelTestBuilder& b) { build(b, sum_name, input_names); };
+  ASSERT_STATUS_OK(TestGraphTransformer(builder, 17, logger,
+                                        std::make_unique<SkipSimplifiedLayerNormFusion>(),
+                                        TransformerLevel::Level2, 1, nullptr, checker));
+}
+
+template <typename T, typename ScaleT = T>
+void RunSkipRmsGraphTest(const SkipRmsOptions& opts, bool expect_fused, const logging::Logger& logger) {
+  RunSkipRmsGraphTest(opts, expect_fused, logger,
+                      [&](ModelTestBuilder& builder, std::string& sum, std::vector<std::string>& inputs) {
+                        BuildSkipRms<T, ScaleT>(builder, opts, sum, inputs);
+                      });
+}
+
+void BuildDecomposedSkipRms(ModelTestBuilder& builder) {
+  const std::vector<int64_t> shape{2, 3, 8};
+  auto* input = builder.MakeInput<MLFloat16>(shape, MLFloat16(-1.0f), MLFloat16(1.0f));
+  auto* skip = builder.MakeInput<MLFloat16>(shape, MLFloat16(-1.0f), MLFloat16(1.0f));
+  auto* sum = builder.MakeOutput();
+  builder.AddNode("Add", {input, skip}, {sum});
+  auto* sum_fp32 = builder.MakeIntermediate();
+  builder.AddNode("Cast", {sum}, {sum_fp32}).AddAttribute("to", int64_t{TensorProto_DataType_FLOAT});
+  auto* squared = builder.MakeIntermediate();
+  auto* mean = builder.MakeIntermediate();
+  auto* stabilized = builder.MakeIntermediate();
+  auto* denominator = builder.MakeIntermediate();
+  auto* normalized = builder.MakeIntermediate();
+  builder.AddNode("Pow", {sum_fp32, builder.MakeScalarInitializer<float>(2.0f)}, {squared});
+  builder.AddNode("ReduceMean", {squared}, {mean}).AddAttribute("axes", std::vector<int64_t>{-1});
+  builder.AddNode("Add", {mean, builder.MakeScalarInitializer<float>(0.002f)}, {stabilized});
+  builder.AddNode("Sqrt", {stabilized}, {denominator});
+  builder.AddNode("Div", {sum_fp32, denominator}, {normalized});
+  auto* normalized_fp16 = builder.MakeIntermediate();
+  builder.AddNode("Cast", {normalized}, {normalized_fp16}).AddAttribute("to", int64_t{TensorProto_DataType_FLOAT16});
+  builder.AddNode("Mul", {normalized_fp16, builder.MakeInitializer<MLFloat16>({8}, MLFloat16(0.5f), MLFloat16(1.5f))},
+                  {builder.MakeOutput()});
+}
+
+void EnableCudaSkipRmsFusion(SessionOptions& options) {
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsCudaEnableSkipRmsNormFusion, "1"));
+}
+
+template <typename T>
+void RunSkipRmsCudaParity(double tolerance) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) GTEST_SKIP() << "CUDA execution provider is not available";
+  NameMLValMap feeds;
+  std::vector<std::string> output_names;
+  std::string input_name;
+  std::string skip_name;
+  auto build = [&](ModelTestBuilder& builder) {
+    const std::vector<int64_t> shape{2, 3, 8};
+    auto* input = builder.MakeInput<T>(shape, T(-1.0f), T(1.0f));
+    auto* skip = builder.MakeInput<T>(shape, T(-1.0f), T(1.0f));
+    auto* sum = builder.MakeOutput();
+    builder.AddNode("Add", {input, skip}, {sum});
+    builder.AddNode("SimplifiedLayerNormalization",
+                    {sum, builder.MakeInitializer<T>({8}, T(0.5f), T(1.5f))}, {builder.MakeOutput()});
+    feeds = builder.feeds_;
+    output_names = builder.output_names_;
+    input_name = input->Name();
+    skip_name = skip->Name();
+  };
+  auto check = [&](InferenceSessionWrapper& session) {
+    auto counts = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(counts["com.microsoft.SkipSimplifiedLayerNormalization"], 1);
+    EXPECT_EQ(counts["Add"], 0);
+    EXPECT_EQ(counts["SimplifiedLayerNormalization"], 0);
+    std::vector<OrtValue> fetches;
+    ASSERT_STATUS_OK(session.Run(RunOptions(), feeds, output_names, &fetches));
+    ASSERT_EQ(fetches.size(), 2u);
+    const auto& input = feeds.at(input_name).Get<Tensor>();
+    const auto& skip = feeds.at(skip_name).Get<Tensor>();
+    const auto& sum = fetches[0].Get<Tensor>();
+    ASSERT_EQ(sum.Shape(), input.Shape());
+    for (int64_t i = 0; i < sum.Shape().Size(); ++i) {
+      const T expected(static_cast<float>(input.Data<T>()[i]) + static_cast<float>(skip.Data<T>()[i]));
+      EXPECT_EQ(sum.Data<T>()[i], expected);
+    }
+  };
+  TransformerTester(build, check, TransformerLevel::Level1, TransformerLevel::Level2,
+                    17, tolerance, tolerance, nullptr, EnableCudaSkipRmsFusion, {}, std::move(cuda_ep));
+}
+
+}  // namespace
+
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionBothAddOrders) {
+  for (bool skip_first : {false, true}) {
+    SkipRmsOptions opts;
+    opts.skip_first = skip_first;
+    opts.axis = skip_first ? 2 : -1;
+    RunSkipRmsGraphTest<MLFloat16>(opts, true, *logger_);
+  }
+}
+
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionPreservesSharedSumAndInputEdges) {
+  for (bool skip_first : {false, true}) {
+    for (int mode : {1, 2, 3}) {
+      SkipRmsOptions opts;
+      opts.skip_first = skip_first;
+      opts.sum_graph_output = (mode & 1) != 0;
+      opts.sum_consumer = (mode & 2) != 0;
+      opts.produced_inputs = true;
+      RunSkipRmsGraphTest<MLFloat16>(opts, true, *logger_);
+    }
+  }
+}
+
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionRejectsUnsafeShapesAndStatistics) {
+  SkipRmsOptions opts;
+  opts.shape = opts.skip_shape = {2, 1, 8};
+  opts.axis = 1;
+  RunSkipRmsGraphTest<MLFloat16>(opts, false, *logger_);
+  opts = {};
+  opts.skip_shape = {1, 3, 8};
+  RunSkipRmsGraphTest<MLFloat16>(opts, false, *logger_);
+  opts = {};
+  opts.shape = opts.skip_shape = {2, -1, 8};
+  RunSkipRmsGraphTest<MLFloat16>(opts, false, *logger_);
+  opts = {};
+  opts.shape = opts.skip_shape = {3, 8};
+  RunSkipRmsGraphTest<MLFloat16>(opts, false, *logger_);
+  opts = {};
+  opts.scale_shape = {1, 8};
+  RunSkipRmsGraphTest<MLFloat16>(opts, false, *logger_);
+  opts = {};
+  opts.statistics = true;
+  RunSkipRmsGraphTest<MLFloat16>(opts, false, *logger_);
+  opts = {};
+  opts.shape = opts.skip_shape = {2, 3, 0};
+  opts.scale_shape = {0};
+  RunSkipRmsGraphTest<MLFloat16>(opts, false, *logger_);
+  opts = {};
+  opts.shape = opts.skip_shape = {65536, 65536, 8};
+  RunSkipRmsGraphTest<MLFloat16>(opts, false, *logger_);
+  opts = {};
+  opts.epsilon = -0.1f;
+  RunSkipRmsGraphTest<MLFloat16>(opts, false, *logger_);
+}
+
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionRejectsUnsupportedTypesAndCpu) {
+  SkipRmsOptions opts;
+  opts.stash_type = TensorProto_DataType_DOUBLE;
+  RunSkipRmsGraphTest<MLFloat16>(opts, false, *logger_);
+  opts = {};
+  RunSkipRmsGraphTest<MLFloat16, float>(opts, false, *logger_);
+  RunSkipRmsGraphTest<float>(opts, false, *logger_);
+  RunSkipRmsGraphTest<BFloat16>(opts, false, *logger_);
+  RunSkipRmsGraphTest<double>(opts, false, *logger_);
+  opts.ep = kCpuExecutionProvider;
+  RunSkipRmsGraphTest<MLFloat16>(opts, false, *logger_);
+}
+
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionRejectsScaleDerivedFromSum) {
+  SkipRmsOptions opts;
+  opts.scale_from_sum = true;
+  RunSkipRmsGraphTest<MLFloat16>(opts, false, *logger_);
+}
+
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionOptInAndDisableControl) {
+  for (const auto& [opt_in, excluded_by_name] :
+       {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+    Model model("SkipRmsPipeline", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+                {{kOnnxDomain, 17}, {kMSDomain, 1}}, {}, *logger_);
+    Graph& graph = model.MainGraph();
+    ModelTestBuilder builder(graph);
+    BuildDecomposedSkipRms(builder);
+    builder.SetGraphOutputs();
+    ASSERT_STATUS_OK(graph.Resolve());
+    for (auto& node : graph.Nodes()) node.SetExecutionProviderType(kCudaExecutionProvider);
+    auto cpu_ep = DefaultCpuExecutionProvider();
+    SessionOptions session_options;
+    if (opt_in) EnableCudaSkipRmsFusion(session_options);
+    GraphTransformerManager manager{5};
+    const InlinedHashSet<std::string> excluded =
+        excluded_by_name ? InlinedHashSet<std::string>{"SkipSimplifiedLayerNormFusion"} : InlinedHashSet<std::string>{};
+    for (auto level : {TransformerLevel::Level1, TransformerLevel::Level2}) {
+      for (auto& transformer :
+           optimizer_utils::GenerateTransformers(level, session_options, *cpu_ep, *logger_, excluded)) {
+        ASSERT_STATUS_OK(manager.Register(std::move(transformer), level));
+      }
+    }
+    ASSERT_STATUS_OK(manager.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
+    ASSERT_STATUS_OK(manager.ApplyTransformers(graph, TransformerLevel::Level2, *logger_));
+    auto counts = CountOpsInGraph(graph);
+    const bool expect_fused = opt_in && !excluded_by_name;
+    EXPECT_EQ(counts["com.microsoft.SkipSimplifiedLayerNormalization"], expect_fused ? 1 : 0);
+    EXPECT_EQ(counts["SimplifiedLayerNormalization"], expect_fused ? 0 : 1);
+    EXPECT_EQ(counts["Add"], expect_fused ? 0 : 1);
+    EXPECT_EQ(counts["Pow"], 0);
+    ASSERT_STATUS_OK(graph.Resolve());
+  }
+}
+
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionCudaParity) {
+  RunSkipRmsCudaParity<MLFloat16>(2e-3);
+}
+
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionCudaDecomposedPipelineParity) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) GTEST_SKIP() << "CUDA execution provider is not available";
+  auto check = [](InferenceSessionWrapper& session) {
+    auto counts = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(counts["com.microsoft.SkipSimplifiedLayerNormalization"], 1);
+    EXPECT_EQ(counts["Pow"], 0);
+    EXPECT_EQ(counts["Add"], 0);
+  };
+  TransformerTester(BuildDecomposedSkipRms, check, TransformerLevel::Level1, TransformerLevel::Level2,
+                    17, 2e-3, 2e-3, nullptr, EnableCudaSkipRmsFusion, {}, std::move(cuda_ep));
+}
+
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionLeavesLargeFloatScaleUnfused) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) GTEST_SKIP() << "CUDA execution provider is not available";
+  auto build = [](ModelTestBuilder& builder) {
+    const std::vector<int64_t> shape{1, 1, 8};
+    auto* input = builder.MakeInput<float>(shape, std::vector<float>(8, 2.0f));
+    auto* skip = builder.MakeInput<float>(shape, std::vector<float>(8, 0.0f));
+    auto* sum = builder.MakeIntermediate();
+    builder.AddNode("Add", {input, skip}, {sum});
+    builder.AddNode("SimplifiedLayerNormalization",
+                    {sum, builder.MakeInitializer<float>({8}, std::vector<float>(8, 2.5e38f))},
+                    {builder.MakeOutput()});
+  };
+  auto check = [](InferenceSessionWrapper& session) {
+    auto counts = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(counts["com.microsoft.SkipSimplifiedLayerNormalization"], 0);
+    EXPECT_EQ(counts["SimplifiedLayerNormalization"], 1);
+  };
+  TransformerTester(build, check, TransformerLevel::Level1, TransformerLevel::Level2,
+                    17, 0.0, 0.0, nullptr, EnableCudaSkipRmsFusion, {}, std::move(cuda_ep));
 }
 
 TEST_F(GraphTransformationTests, SkipLayerNormFusionTest) {

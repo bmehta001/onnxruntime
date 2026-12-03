@@ -483,6 +483,10 @@ static const char* const kOrtSessionOptionsResourceCudaPartitioningSettings =
 /// Capacity-aware partitioning uses this same resolved value for Level-1 estimation.
 static const char* const kOrtSessionOptionsCudaFpAIntBGemm = "ep.cuda.fpa_intb_gemm";
 
+// Set to "1" to fuse eligible CUDA FP16 residual adds with SimplifiedLayerNormalization. Default "0".
+// The performance impact depends on the shape, whether the residual sum is reused, and the GPU.
+static const char* const kOrtSessionOptionsCudaEnableSkipRmsNormFusion = "ep.cuda.enable_skip_rms_norm_fusion";
+
 /// Comma-separated positive M buckets used for initial CUDA MatMulNBits tactic profiling.
 /// Overrides the process-wide ORT_FPA_INTB_PROFILE_M environment variable.
 /// Capacity-aware partitioning uses this same resolved value to estimate profiler scratch.
