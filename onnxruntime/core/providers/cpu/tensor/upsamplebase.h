@@ -278,11 +278,14 @@ class UpsampleBase {
     }
 
     // see if we can potentially use the nearest2x optimization. scales are checked at runtime to be {1,1,2,2}
+    // At 2x, half_pixel with round_prefer_floor also maps each output index to floor(index / 2).
     use_nearest2x_optimization_ =
         (opset < 11) ? true
                      : (mode_ == UpsampleMode::NN &&
-                        coordinate_transform_mode_ == ResizeCoordinateTransformationMode::ASYMMETRIC &&
-                        nearest_mode_ == ResizeNearestMode::FLOOR);
+                        ((coordinate_transform_mode_ == ResizeCoordinateTransformationMode::ASYMMETRIC &&
+                          nearest_mode_ == ResizeNearestMode::FLOOR) ||
+                         (coordinate_transform_mode_ == ResizeCoordinateTransformationMode::HALF_PIXEL &&
+                          nearest_mode_ == ResizeNearestMode::ROUND_PREFER_FLOOR)));
 
     if (opset > 10) {
       roi_input_idx_ = 1;

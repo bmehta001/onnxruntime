@@ -38,25 +38,27 @@ void UpsampleNearest2x(int64_t batch_size,
                        int64_t input_height,
                        int64_t input_width,
                        const T* input,
-                       T* output) {
+                       T* output,
+                       concurrency::ThreadPool* tp) {
   const int64_t output_height = input_height * 2;
   const int64_t output_width = input_width * 2;
-  for (int64_t n = 0; n < batch_size; ++n) {
-    for (int64_t c = 0; c < num_channels; ++c) {
-      for (int64_t y = 0; y < output_height; ++y) {
-        const int64_t in_y = y / 2;
-        for (int64_t x = 0; x < input_width; ++x) {
-          const T v = input[in_y * input_width + x];
-          const int64_t oidx = output_width * y + x * 2;
-          output[oidx + 0] = v;
-          output[oidx + 1] = v;
+  const int64_t total_rows = batch_size * num_channels * output_height;
+  const auto row_cost = static_cast<double>(input_width) * sizeof(T);
+  const TensorOpCost cost{row_cost, row_cost * 2, static_cast<double>(output_width)};
+  concurrency::ThreadPool::TryParallelFor(
+      tp, static_cast<std::ptrdiff_t>(total_rows), cost, [&](std::ptrdiff_t first, std::ptrdiff_t last) {
+        for (std::ptrdiff_t row = first; row < last; ++row) {
+          const int64_t y = row % output_height;
+          const int64_t input_row = (row / output_height) * input_height + y / 2;
+          const T* input_row_data = input + input_row * input_width;
+          T* output_row_data = output + row * output_width;
+          for (int64_t x = 0; x < input_width; ++x) {
+            const T value = input_row_data[x];
+            output_row_data[x * 2] = value;
+            output_row_data[x * 2 + 1] = value;
+          }
         }
-      }
-
-      input += input_height * input_width;
-      output += output_height * output_width;
-    }
-  }
+      });
 }
 
 static std::vector<int64_t> UpsampleNearestSetupRank1InputMapping(
@@ -294,13 +296,14 @@ static Status UpsampleNearest(const T* input,
                               T extrapolation_value,
                               bool use_nearest2x_optimization,
                               const GetOriginalCoordinateFunc& get_original_coordinate,
-                              const GetNearestPixelFunc& get_nearest_pixel) {
+                              const GetNearestPixelFunc& get_nearest_pixel,
+                              concurrency::ThreadPool* tp) {
   ORT_RETURN_IF_ERROR(ValidateUpsampleInput(input, output, input_shape, output_shape, is_resize));
 
   // special case with fast path
   if (use_nearest2x_optimization && input_shape.NumDimensions() == 4 &&
       scales[0] == 1 && scales[1] == 1 && scales[2] == 2 && scales[3] == 2) {
-    UpsampleNearest2x<T>(input_shape[0], input_shape[1], input_shape[2], input_shape[3], input, output);
+    UpsampleNearest2x<T>(input_shape[0], input_shape[1], input_shape[2], input_shape[3], input, output, tp);
     return Status::OK();
   }
 
@@ -904,7 +907,7 @@ std::array<float, CubicModeGridLength> GetCubicCoeffs(float s, float cubic_coeff
   return coeffs;
 }
 
-namespace {
+namespace upsample_detail {
 // Source taps and weights for one output coordinate along one axis of bicubic resize.
 struct CubicTaps {
   std::array<int64_t, CubicModeGridLength> index;  // clamped to [0, input_size - 1]
@@ -946,7 +949,7 @@ std::vector<CubicTaps> ComputeCubicTaps(int64_t output_size, int64_t input_size,
   }
   return taps;
 }
-}  // namespace
+}  // namespace upsample_detail
 
 // Separable bicubic resize: each block of output rows first interpolates the source rows it references along x,
 // then combines four of those rows along y. Arithmetic order matches the per-pixel formulation.
@@ -973,10 +976,12 @@ void ResizeBiCubic(int64_t batch_size,
   const auto roi_x_start = roi.size() / 2 - 1;
   const auto roi_x_end = roi.size() - 1;
 
-  const auto y_taps = ComputeCubicTaps(output_height, input_height, height_scale, cubic_coeff_a, use_extrapolation,
-                                       exclude_outside, roi[roi_y_start], roi[roi_y_end], get_original_coordinate);
-  auto x_taps = ComputeCubicTaps(output_width, input_width, width_scale, cubic_coeff_a, use_extrapolation,
-                                 exclude_outside, roi[roi_x_start], roi[roi_x_end], get_original_coordinate);
+  const auto y_taps = upsample_detail::ComputeCubicTaps(output_height, input_height, height_scale, cubic_coeff_a,
+                                                        use_extrapolation, exclude_outside, roi[roi_y_start],
+                                                        roi[roi_y_end], get_original_coordinate);
+  auto x_taps = upsample_detail::ComputeCubicTaps(output_width, input_width, width_scale, cubic_coeff_a,
+                                                  use_extrapolation, exclude_outside, roi[roi_x_start],
+                                                  roi[roi_x_end], get_original_coordinate);
   for (auto& t : x_taps) {
     if (!t.extrapolate) {
       for (auto& c : t.coeff) {
@@ -1122,7 +1127,8 @@ Status Upsample<T>::BaseCompute(OpKernelContext* context,
     case UpsampleMode::NN:
       return UpsampleNearest<T>(X->Data<T>(), Y->MutableData<T>(), X->Shape(), Y->Shape(),
                                 scales, roi, is_resize_, use_extrapolation_, static_cast<T>(extrapolation_value_),
-                                use_nearest2x_optimization_, get_original_coordinate_, get_nearest_pixel_);
+                                use_nearest2x_optimization_, get_original_coordinate_, get_nearest_pixel_,
+                                context->GetOperatorThreadPool());
     case UpsampleMode::LINEAR: {
       // Supports 'bilinear' and 'trilinear' sampling only
 
