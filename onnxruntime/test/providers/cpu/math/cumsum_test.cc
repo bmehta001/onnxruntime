@@ -130,13 +130,17 @@ TEST(CumSumTest, ParallelIndependentScans) {
 // dimension allows.
 template <typename T>
 void TestWebGpuLongAxisScans() {
-  for (const auto& shape : {std::vector<int64_t>{1, 257, 1}, {2, 1000, 1}, {3, 300, 5}, {65600, 257, 1}}) {
+  for (const auto& shape : {std::vector<int64_t>{1, 257, 1}, {2, 513, 1}, {3, 513, 5}, {65600, 257, 1}}) {
     const int64_t outer = shape[0];
     const int64_t width = shape[1];
     const int64_t inner = shape[2];
     std::vector<T> input(outer * width * inner);
     for (size_t i = 0; i < input.size(); ++i) {
-      input[i] = static_cast<T>(static_cast<int>(i % 7) - 3);
+      if constexpr (std::is_floating_point_v<T>) {
+        input[i] = static_cast<T>(static_cast<int>(i % 97) - 48) / T(997);
+      } else {
+        input[i] = static_cast<T>(static_cast<int>(i % 7) - 3);
+      }
     }
     for (bool exclusive : {false, true}) {
       for (bool reverse : {false, true}) {
@@ -167,8 +171,11 @@ void TestWebGpuLongAxisScans() {
         test.AddInput<T>("x", shape, input);
         test.AddInput<int64_t>("axis", {}, {1});
         test.AddOutput<T>("y", shape, expected);
-        test.SetOutputTolerance(0.0f, 0.0f);
-        test.ConfigEp(std::move(provider)).RunWithConfig();
+        const float tolerance = std::is_floating_point_v<T> ? 2e-5f : 0.0f;
+        test.SetOutputTolerance(tolerance, tolerance);
+        SessionOptions options;
+        ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+        test.Config(options).ConfigEp(std::move(provider)).RunWithConfig();
       }
     }
   }

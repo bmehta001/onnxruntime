@@ -25,8 +25,8 @@ class CumSumProgram final : public Program<CumSumProgram> {
 // work is linear in the axis length instead of quadratic.
 class CumSumScanProgram final : public Program<CumSumScanProgram> {
  public:
-  CumSumScanProgram(uint32_t workgroup_size, bool exclusive, bool reverse)
-      : Program{"CumSumScan"}, workgroup_size_{workgroup_size}, exclusive_{exclusive}, reverse_{reverse} {}
+  CumSumScanProgram(uint32_t workgroup_size, uint32_t items_per_thread, bool exclusive, bool reverse)
+      : Program{"CumSumScan"}, workgroup_size_{workgroup_size}, items_per_thread_{items_per_thread}, exclusive_{exclusive}, reverse_{reverse} {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
 
@@ -36,6 +36,7 @@ class CumSumScanProgram final : public Program<CumSumScanProgram> {
 
  private:
   uint32_t workgroup_size_;
+  uint32_t items_per_thread_;
   bool exclusive_;
   bool reverse_;
 };
