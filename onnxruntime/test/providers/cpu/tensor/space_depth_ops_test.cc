@@ -155,6 +155,53 @@ TEST(TensorOpTest, DepthToSpaceOpset28BlocksizeThree) {
   test.Run();
 }
 
+TEST(TensorOpTest, DepthToSpaceThreadedRows) {
+  constexpr int64_t batch = 2;
+  constexpr int64_t input_depth = 64;
+  constexpr int64_t input_height = 32;
+  constexpr int64_t input_width = 32;
+  constexpr int64_t blocksize = 2;
+  constexpr int64_t output_depth = input_depth / (blocksize * blocksize);
+  constexpr int64_t output_height = input_height * blocksize;
+  constexpr int64_t output_width = input_width * blocksize;
+
+  std::vector<float> input(batch * input_depth * input_height * input_width);
+  for (size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<float>(i % 251);
+  }
+
+  for (const std::string mode : {"DCR", "CRD"}) {
+    std::vector<float> expected(input.size());
+    for (int64_t n = 0; n < batch; ++n) {
+      for (int64_t c = 0; c < output_depth; ++c) {
+        for (int64_t y = 0; y < output_height; ++y) {
+          for (int64_t x = 0; x < output_width; ++x) {
+            const int64_t block_y = y % blocksize;
+            const int64_t block_x = x % blocksize;
+            const int64_t input_channel = mode == "DCR"
+                                              ? (block_y * blocksize + block_x) * output_depth + c
+                                              : (c * blocksize + block_y) * blocksize + block_x;
+            const int64_t input_index =
+                ((n * input_depth + input_channel) * input_height + y / blocksize) * input_width + x / blocksize;
+            const int64_t output_index =
+                ((n * output_depth + c) * output_height + y) * output_width + x;
+            expected[output_index] = input[input_index];
+          }
+        }
+      }
+    }
+
+    OpTester test("DepthToSpace", 13);
+    test.AddAttribute("blocksize", blocksize);
+    test.AddAttribute("mode", mode.c_str());
+    test.AddInput<float>("input", {batch, input_depth, input_height, input_width}, input);
+    test.AddOutput<float>("output", {batch, output_depth, output_height, output_width}, expected);
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+    test.ConfigEps(std::move(execution_providers)).RunWithConfig();
+  }
+}
+
 TEST(TensorOpTest, SpaceDepthOpset28RejectsInvalidAttributesAndShapes) {
   const auto run_on_cpu = [](OpTester& test, const char* expected_failure) {
     std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
