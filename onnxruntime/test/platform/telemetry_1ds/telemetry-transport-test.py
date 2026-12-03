@@ -18,7 +18,8 @@ if os.name == "nt":
 
 
 class Collector(http.server.ThreadingHTTPServer):
-    daemon_threads = True
+    # Drain handlers before Python finalizes and flushes their stderr output.
+    daemon_threads = False
 
     def server_bind(self):
         # HTTPServer resolves a hostname here; this numeric-only fixture needs no DNS.
@@ -37,6 +38,8 @@ class Collector(http.server.ThreadingHTTPServer):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    timeout = 5
+
     def log_message(self, *_args):
         pass
 
