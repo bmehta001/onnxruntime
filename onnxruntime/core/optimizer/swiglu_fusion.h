@@ -24,4 +24,18 @@ class SwiGluFusion : public GraphTransformer {
   Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;
 };
 
+// CUDA-only: pack closed same-X FP16 RTN4 projections (block32, aligned K, flat scales,
+// no zero-point/g_idx/bias) into one MatMulNBits and the existing packed SwiGLU.
+class SwiGluProjectionFusion : public GraphTransformer {
+ public:
+  explicit SwiGluProjectionFusion(
+      const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
+      : GraphTransformer("SwiGluProjectionFusion", compatible_execution_providers) {}
+
+  Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;
+
+ private:
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(SwiGluProjectionFusion);
+};
+
 }  // namespace onnxruntime

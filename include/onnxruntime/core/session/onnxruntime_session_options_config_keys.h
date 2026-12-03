@@ -114,6 +114,11 @@ static const char* const kOrtSessionOptionsEnableGeluApproximation = "optimizati
 // CastElimination with chain elimination has side effects which may change the inference results. It is disabled by default due to this.
 static const char* const kOrtSessionOptionsEnableCastChainElimination = "optimization.enable_cast_chain_elimination";
 
+// Set to "1" to pack eligible CUDA FP16 MatMulNBits projections feeding SwiGLU. Default "0".
+// The performance impact depends on the projection dimensions and the GPU.
+static const char* const kOrtSessionOptionsCudaEnableSwiGluProjectionFusion =
+    "ep.cuda.enable_swiglu_projection_fusion";
+
 // This setting controls whether to enable AheadOfTime function inlining.
 // AOT function inlining examines the graph and attempts to inline as many locally defined functions in the model
 // as possible with the help of enabled execution providers.

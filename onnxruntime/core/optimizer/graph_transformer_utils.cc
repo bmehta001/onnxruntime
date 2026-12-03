@@ -412,6 +412,10 @@ InlinedVector<std::unique_ptr<GraphTransformer>> GenerateTransformers(
       transformers.emplace_back(std::make_unique<FastGeluFusion>(cpu_cuda_dml_webgpu_eps));
       transformers.emplace_back(std::make_unique<QuickGeluFusion>(cpu_cuda_dml_js_webgpu_eps));
       transformers.emplace_back(std::make_unique<SwiGluFusion>(cuda_eps));
+      if (session_options.config_options.GetConfigOrDefault(kOrtSessionOptionsCudaEnableSwiGluProjectionFusion, "0") ==
+          "1") {
+        transformers.emplace_back(std::make_unique<SwiGluProjectionFusion>(cuda_eps));
+      }
 
       // GeluApproximation has side effects which may change results. It needs to be manually enabled,
       // or alternatively the model can be updated offline using a model conversion script

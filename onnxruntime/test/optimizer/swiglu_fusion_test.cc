@@ -2,6 +2,9 @@
 // Licensed under the MIT License.
 
 #include <cmath>
+#include <chrono>
+#include <filesystem>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -9,7 +12,11 @@
 #include "core/framework/tensor.h"
 #include "core/graph/graph_utils.h"
 #include "core/graph/model.h"
+#include "core/graph/model_saving_options.h"
 #include "core/optimizer/swiglu_fusion.h"
+#include "core/optimizer/graph_transformer_utils.h"
+#include "core/optimizer/initializer.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 
 #include "test/util/include/asserts.h"
 #include "test/util/include/default_providers.h"
@@ -384,6 +391,392 @@ TEST_F(GraphTransformationTests, SwiGluFusionCudaFloat16KeepsSignOfZero) {
 
 TEST_F(GraphTransformationTests, SwiGluFusionCudaBFloat16KeepsSignOfZero) {
   RunCudaSignedZeroTest<BFloat16>();
+}
+
+namespace {
+
+constexpr int64_t kProjectionK = 64;
+constexpr int64_t kProjectionN = 8;
+
+struct ProjectionOptions {
+  bool up_first = false;
+  bool dynamic_shape = false;
+  bool typed_data = false;
+  bool decomposed = false;
+  const char* ep = kCudaExecutionProvider;
+};
+
+struct ProjectionNodes {
+  Node* gate;
+  Node* up;
+  Node* swiglu;
+  Node* source;
+};
+
+std::vector<uint8_t> ProjectionWeights(bool gate) {
+  std::vector<uint8_t> values(kProjectionN * (kProjectionK / 32) * 16);
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = static_cast<uint8_t>((i * (gate ? 7 : 11) + (gate ? 19 : 31)) % 256);
+  }
+  return values;
+}
+
+std::vector<MLFloat16> ProjectionScales(bool gate) {
+  std::vector<MLFloat16> values(kProjectionN * (kProjectionK / 32));
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = MLFloat16(0.0125f * static_cast<float>(i + (gate ? 1 : 2)));
+  }
+  return values;
+}
+
+ProjectionNodes BuildProjections(ModelTestBuilder& builder, const ProjectionOptions& opts) {
+  const std::vector<int64_t> shape{1, 2, kProjectionK};
+  NodeArg* input = opts.dynamic_shape
+                       ? builder.MakeInput<MLFloat16>(std::optional<std::vector<int64_t>>{{-1, -1, kProjectionK}})
+                       : builder.MakeInput<MLFloat16>(shape, MLFloat16(-0.5f), MLFloat16(0.5f));
+  NodeArg* x = builder.MakeIntermediate<MLFloat16>(opts.dynamic_shape ? std::vector<int64_t>{-1, -1, kProjectionK}
+                                                                      : shape);
+  Node& source = builder.AddNode("Identity", {input}, {x});
+  const auto add_projection = [&](bool gate) -> Node* {
+    auto weights = ProjectionWeights(gate);
+    auto scales = ProjectionScales(gate);
+    NodeArg* b = nullptr;
+    NodeArg* s = nullptr;
+    if (opts.typed_data) {
+      ONNX_NAMESPACE::TensorProto weight;
+      weight.set_name(builder.graph_.GenerateNodeArgName("typed_weight"));
+      weight.set_data_type(ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+      for (int64_t dim : {kProjectionN, kProjectionK / 32, int64_t{16}}) weight.add_dims(dim);
+      for (uint8_t value : weights) weight.add_int32_data(value);
+      b = &graph_utils::AddInitializer(builder.graph_, weight);
+      ONNX_NAMESPACE::TensorProto scale;
+      scale.set_name(builder.graph_.GenerateNodeArgName("typed_scale"));
+      scale.set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
+      scale.add_dims(static_cast<int64_t>(scales.size()));
+      for (MLFloat16 value : scales) scale.add_int32_data(value.val);
+      s = &graph_utils::AddInitializer(builder.graph_, scale);
+    } else {
+      b = builder.MakeInitializer<uint8_t>({kProjectionN, kProjectionK / 32, 16}, weights);
+      s = builder.MakeInitializer<MLFloat16>({kProjectionN * (kProjectionK / 32)}, scales);
+    }
+    NodeArg* output = builder.MakeIntermediate<MLFloat16>(
+        opts.dynamic_shape ? std::vector<int64_t>{-1, -1, kProjectionN} : std::vector<int64_t>{1, 2, kProjectionN});
+    Node& node = builder.AddNode("MatMulNBits", {x, b, s}, {output}, kMSDomain);
+    node.AddAttribute("K", kProjectionK);
+    node.AddAttribute("N", kProjectionN);
+    node.AddAttribute("bits", int64_t{4});
+    node.AddAttribute("block_size", int64_t{32});
+    return &node;
+  };
+  Node* gate = nullptr;
+  Node* up = nullptr;
+  if (opts.up_first) {
+    up = add_projection(false);
+    gate = add_projection(true);
+  } else {
+    gate = add_projection(true);
+    up = add_projection(false);
+  }
+  NodeArg* output = builder.MakeOutput<MLFloat16>(std::nullopt);
+  Node* swiglu = nullptr;
+  if (opts.decomposed) {
+    NodeArg* sigmoid = builder.MakeIntermediate<MLFloat16>(std::nullopt);
+    NodeArg* silu = builder.MakeIntermediate<MLFloat16>(std::nullopt);
+    builder.AddNode("Sigmoid", {gate->MutableOutputDefs()[0]}, {sigmoid});
+    builder.AddNode("Mul", {gate->MutableOutputDefs()[0], sigmoid}, {silu});
+    builder.AddNode("Mul", {silu, up->MutableOutputDefs()[0]}, {output});
+  } else {
+    swiglu = &builder.AddNode("SwiGLU", {gate->MutableOutputDefs()[0], up->MutableOutputDefs()[0]},
+                              {output}, kMSDomain);
+    swiglu->AddAttribute("activation_alpha", 1.25f);
+    swiglu->AddAttribute("activation_beta", 0.125f);
+    swiglu->AddAttribute("limit", 3.0f);
+    swiglu->AddAttribute("round_activation", int64_t{1});
+  }
+  for (auto& node : builder.graph_.Nodes()) node.SetExecutionProviderType(opts.ep);
+  return {gate, up, swiglu, &source};
+}
+
+void CheckProjectionPacking(const Graph& graph, bool expect_packed, bool check_bytes = true) {
+  auto counts = CountOpsInGraph(graph);
+  ASSERT_EQ(counts["com.microsoft.MatMulNBits"], expect_packed ? 1 : 2);
+  ASSERT_EQ(counts["com.microsoft.SwiGLU"], 1);
+  for (const auto& node : graph.Nodes()) {
+    if (node.OpType() == "SwiGLU") {
+      EXPECT_EQ(node.InputDefs().size(), expect_packed ? 1u : 2u);
+    }
+    if (!expect_packed || node.OpType() != "MatMulNBits") continue;
+    EXPECT_EQ(graph_utils::GetNodeAttribute(node, "N")->i(), 2 * kProjectionN);
+    EXPECT_EQ(node.GetExecutionProviderType(), kCudaExecutionProvider);
+    if (!check_bytes) continue;
+    auto weights = ProjectionWeights(true);
+    auto up_weights = ProjectionWeights(false);
+    weights.insert(weights.end(), up_weights.begin(), up_weights.end());
+    auto scales = ProjectionScales(true);
+    auto up_scales = ProjectionScales(false);
+    scales.insert(scales.end(), up_scales.begin(), up_scales.end());
+    const auto* b = graph.GetConstantInitializer(node.InputDefs()[1]->Name(), true);
+    const auto* s = graph.GetConstantInitializer(node.InputDefs()[2]->Name(), true);
+    ASSERT_NE(b, nullptr);
+    ASSERT_NE(s, nullptr);
+    Initializer packed_b(graph, *b, graph.ModelPath(), true);
+    Initializer packed_s(graph, *s, graph.ModelPath(), true);
+    auto actual_b = packed_b.DataAsSpan<uint8_t>();
+    auto actual_s = packed_s.DataAsSpan<MLFloat16>();
+    ASSERT_EQ(actual_b.size(), weights.size());
+    ASSERT_EQ(actual_s.size(), scales.size());
+    for (size_t i = 0; i < weights.size(); ++i) EXPECT_EQ(actual_b[i], weights[i]);
+    for (size_t i = 0; i < scales.size(); ++i) EXPECT_EQ(actual_s[i].val, scales[i].val);
+  }
+}
+
+}  // namespace
+
+TEST_F(GraphTransformationTests, SwiGluProjectionFusionPacksRawAndTypedWithDynamicLeadingDims) {
+  for (bool typed : {false, true}) {
+    for (bool up_first : {false, true}) {
+      Model model("ProjectionPacking", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+                  {{kOnnxDomain, 14}, {kMSDomain, 1}}, {}, *logger_);
+      Graph& graph = model.MainGraph();
+      ModelTestBuilder builder(graph);
+      ProjectionOptions opts;
+      opts.typed_data = typed;
+      opts.up_first = up_first;
+      opts.dynamic_shape = true;
+      auto nodes = BuildProjections(builder, opts);
+      const auto source_index = nodes.source->Index();
+      const auto output_name = nodes.swiglu->OutputDefs()[0]->Name();
+      // A shared initializer must survive even though its original projection is removed.
+      const auto weight_name = nodes.gate->InputDefs()[1]->Name();
+      auto* weight_arg = nodes.gate->MutableInputDefs()[1];
+      builder.AddNode("Identity", {weight_arg}, {builder.MakeOutput<uint8_t>(std::nullopt)});
+      builder.SetGraphOutputs();
+      ASSERT_STATUS_OK(graph.Resolve());
+      const auto original_attributes = nodes.swiglu->GetAttributes();
+      bool modified = false;
+      SwiGluProjectionFusion transformer;
+      ASSERT_STATUS_OK(transformer.ApplyImpl(graph, modified, 0, *logger_));
+      ASSERT_TRUE(modified);
+      CheckProjectionPacking(graph, true);
+      for (const auto& node : graph.Nodes()) {
+        if (node.OpType() == "MatMulNBits") {
+          const auto* edge = graph_utils::GetInputEdge(node, 0);
+          ASSERT_NE(edge, nullptr);
+          EXPECT_EQ(edge->GetNode().Index(), source_index);
+        } else if (node.OpType() == "SwiGLU") {
+          EXPECT_EQ(node.OutputDefs()[0]->Name(), output_name);
+          ASSERT_EQ(node.GetAttributes().size(), original_attributes.size());
+          for (const auto& [name, value] : original_attributes) {
+            EXPECT_EQ(node.GetAttributes().at(name).SerializeAsString(), value.SerializeAsString());
+          }
+          EXPECT_EQ(node.GetExecutionProviderType(), kCudaExecutionProvider);
+          ASSERT_NE(graph_utils::GetInputEdge(node, 0), nullptr);
+        }
+      }
+      ASSERT_STATUS_OK(graph.Resolve());
+      EXPECT_NE(graph.GetConstantInitializer(weight_name, true), nullptr);
+      CheckProjectionPacking(graph, true);
+    }
+  }
+}
+
+TEST_F(GraphTransformationTests, SwiGluProjectionFusionRejectsUnsafeTopologyTypesAndLayouts) {
+  const std::vector<std::string> cases{
+      "cpu", "other_x", "shared_output", "graph_output", "nonconstant", "overridable", "accuracy",
+      "bits", "block_size", "K", "N", "prepacked", "weight_layout", "scale_layout", "type", "optional_input",
+      "float", "bfloat16", "k_tail", "n_overflow", "size_overflow"};
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case);
+    Model model("RejectProjection", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+                {{kOnnxDomain, 14}, {kMSDomain, 1}}, {}, *logger_);
+    Graph& graph = model.MainGraph();
+    ModelTestBuilder builder(graph);
+    ProjectionOptions opts;
+    if (test_case == "cpu") opts.ep = kCpuExecutionProvider;
+    auto nodes = BuildProjections(builder, opts);
+    builder.SetGraphOutputs();
+    ASSERT_STATUS_OK(graph.Resolve());
+    // Mutate after Resolve: some negative cases deliberately have inconsistent operator metadata.
+    if (test_case == "other_x") {
+      nodes.up->MutableInputDefs()[0] = builder.MakeInput<MLFloat16>(
+          std::optional<std::vector<int64_t>>{{1, 2, kProjectionK}});
+    } else if (test_case == "shared_output") {
+      builder.AddNode("Identity", {nodes.gate->MutableOutputDefs()[0]},
+                      {builder.MakeOutput<MLFloat16>(std::nullopt)});
+      builder.SetGraphOutputs();
+      ASSERT_STATUS_OK(graph.Resolve());
+    } else if (test_case == "graph_output") {
+      auto outputs = graph.GetOutputs();
+      outputs.push_back(nodes.gate->MutableOutputDefs()[0]);
+      graph.SetOutputs(outputs);
+    } else if (test_case == "nonconstant") {
+      nodes.up->MutableInputDefs()[1] = builder.MakeInput<uint8_t>(
+          std::optional<std::vector<int64_t>>{{kProjectionN, kProjectionK / 32, 16}});
+    } else if (test_case == "overridable") {
+      auto inputs = graph.GetInputsIncludingInitializers();
+      inputs.push_back(nodes.gate->MutableInputDefs()[1]);
+      graph.SetInputs(inputs);
+      ASSERT_STATUS_OK(graph.Resolve());
+    } else if (test_case == "accuracy") {
+      nodes.up->AddAttribute("accuracy_level", int64_t{1});
+    } else if (test_case == "bits" || test_case == "block_size" || test_case == "K" || test_case == "N") {
+      nodes.up->AddAttribute(test_case, int64_t{16});
+    } else if (test_case == "prepacked") {
+      nodes.up->AddAttribute("weight_prepacked", int64_t{1});
+    } else if (test_case == "weight_layout") {
+      nodes.up->MutableInputDefs()[1] = builder.MakeInitializer<uint8_t>({kProjectionN * 32},
+                                                                         std::vector<uint8_t>(kProjectionN * 32));
+    } else if (test_case == "scale_layout") {
+      nodes.up->MutableInputDefs()[2] = builder.MakeInitializer<MLFloat16>(
+          {kProjectionN, kProjectionK / 32}, ProjectionScales(false));
+    } else if (test_case == "type") {
+      nodes.up->MutableInputDefs()[2] = builder.MakeInitializer<float>(
+          {kProjectionN * (kProjectionK / 32)}, std::vector<float>(kProjectionN * (kProjectionK / 32), 1.0f));
+    } else if (test_case == "optional_input") {
+      nodes.up->MutableInputDefs().push_back(builder.MakeInitializer<uint8_t>({1}, {uint8_t{8}}));
+    } else if (test_case == "float" || test_case == "bfloat16") {
+      auto* other = test_case == "float"
+                        ? builder.MakeInput<float>(std::optional<std::vector<int64_t>>{{1, 2, kProjectionK}})
+                        : builder.MakeInput<BFloat16>(std::optional<std::vector<int64_t>>{{1, 2, kProjectionK}});
+      nodes.gate->MutableInputDefs()[0] = other;
+      nodes.up->MutableInputDefs()[0] = other;
+    } else if (test_case == "k_tail") {
+      nodes.gate->AddAttribute("K", kProjectionK + 1);
+      nodes.up->AddAttribute("K", kProjectionK + 1);
+    } else if (test_case == "n_overflow") {
+      nodes.gate->AddAttribute("N", std::numeric_limits<int64_t>::max());
+    } else if (test_case == "size_overflow") {
+      nodes.gate->AddAttribute("K", std::numeric_limits<int64_t>::max() / 32 * 32);
+    }
+    bool modified = false;
+    ASSERT_STATUS_OK(SwiGluProjectionFusion().ApplyImpl(graph, modified, 0, *logger_));
+    EXPECT_FALSE(modified);
+    CheckProjectionPacking(graph, false);
+  }
+}
+
+TEST_F(GraphTransformationTests, SwiGluProjectionFusionOptInAndRegistrationOrder) {
+  for (const auto& [enable, exclude] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+    Model model("RegisteredProjectionPacking", false, ModelMetaData(), PathString(),
+                IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 14}, {kMSDomain, 1}}, {}, *logger_);
+    Graph& graph = model.MainGraph();
+    ModelTestBuilder builder(graph);
+    ProjectionOptions opts;
+    opts.decomposed = true;
+    BuildProjections(builder, opts);
+    builder.SetGraphOutputs();
+    ASSERT_STATUS_OK(graph.Resolve());
+    // ConstantFolding retains a reference to session_options.config_options.
+    SessionOptions session_options;
+    if (enable) {
+      ASSERT_STATUS_OK(
+          session_options.config_options.AddConfigEntry(kOrtSessionOptionsCudaEnableSwiGluProjectionFusion, "1"));
+    }
+    auto cpu_ep = DefaultCpuExecutionProvider();
+    InlinedHashSet<std::string> disable_list;
+    if (exclude) disable_list.insert("SwiGluProjectionFusion");
+    for (auto level : {TransformerLevel::Level1, TransformerLevel::Level2}) {
+      bool activation_seen = false;
+      for (auto& transformer : optimizer_utils::GenerateTransformers(level, session_options, *cpu_ep, *logger_,
+                                                                     disable_list)) {
+        if (transformer->Name() == "SwiGluFusion") activation_seen = true;
+        if (transformer->Name() == "SwiGluProjectionFusion") EXPECT_TRUE(activation_seen);
+        bool modified = false;
+        ASSERT_STATUS_OK(transformer->Apply(graph, modified, *logger_));
+      }
+    }
+    CheckProjectionPacking(graph, enable && !exclude);
+    auto counts = CountOpsInGraph(graph);
+    EXPECT_EQ(counts["Mul"], 0);
+    EXPECT_EQ(counts["Sigmoid"], 0);
+  }
+}
+
+#if !defined(__wasm__)
+TEST_F(GraphTransformationTests, SwiGluProjectionFusionLoadsFileSlicesAndGraphOwnedExternalMemory) {
+  // Fixtures live in the test working directory, never the system temporary directory.
+  struct FixtureFiles {
+    const std::filesystem::path model_path = std::filesystem::absolute(
+        "swiglu_projection_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".onnx");
+    const std::filesystem::path data_path = std::filesystem::path(model_path).replace_extension(".bin");
+    ~FixtureFiles() {
+      std::error_code error;
+      std::filesystem::remove(model_path, error);
+      std::filesystem::remove(data_path, error);
+    }
+  } files;
+  Model model("ExternalProjectionPacking", false, ModelMetaData(), PathString(),
+              IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 14}, {kMSDomain, 1}}, {}, *logger_);
+  ModelTestBuilder builder(model.MainGraph());
+  BuildProjections(builder, ProjectionOptions{});
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(model.MainGraph().Resolve());
+  ASSERT_STATUS_OK(Model::SaveWithExternalInitializers(model, files.model_path, files.data_path.filename(),
+                                                       ModelSavingOptions{/*initializer_size_threshold=*/0}));
+  for (bool in_memory : {false, true}) {
+    std::shared_ptr<Model> loaded;
+    ASSERT_STATUS_OK(Model::Load(files.model_path.native(), loaded, nullptr, *logger_));
+    Graph& graph = loaded->MainGraph();
+    EXPECT_EQ(graph.ModelPath(), files.model_path);
+    InlinedVector<std::string> constants;
+    for (auto& node : graph.Nodes()) {
+      node.SetExecutionProviderType(kCudaExecutionProvider);
+      if (node.OpType() == "MatMulNBits") {
+        for (size_t i : {size_t{1}, size_t{2}}) {
+          constants.push_back(node.InputDefs()[i]->Name());
+          const auto* proto = graph.GetConstantInitializer(constants.back(), true);
+          ASSERT_NE(proto, nullptr);
+          EXPECT_TRUE(utils::HasExternalDataInFile(*proto));
+        }
+      }
+    }
+    ASSERT_EQ(constants.size(), 4u);
+    if (in_memory) {
+      for (const auto& name : constants) {
+        const auto* proto = graph.GetConstantInitializer(name, true);
+        Initializer data(graph, *proto, graph.ModelPath());
+        ONNX_NAMESPACE::TensorProto replacement;
+        OrtValue value;
+        data.ToProtoWithOrtValue(replacement, value);
+        if (replacement.data_type() == ONNX_NAMESPACE::TensorProto_DataType_UINT8) {
+          ASSERT_TRUE(utils::HasExternalDataInMemory(replacement));
+        }
+        graph.RemoveInitializedTensor(name);
+        ASSERT_STATUS_OK(graph.AddInitializedOrtValue(replacement, value));
+      }
+      // B's backing OrtValue must remain readable even after the original disk blob disappears.
+      ASSERT_TRUE(std::filesystem::remove(files.data_path));
+    }
+    bool modified = false;
+    ASSERT_STATUS_OK(SwiGluProjectionFusion().ApplyImpl(graph, modified, 0, *logger_));
+    ASSERT_TRUE(modified);
+    CheckProjectionPacking(graph, true);
+    ASSERT_STATUS_OK(graph.Resolve());
+    CheckProjectionPacking(graph, true);
+  }
+}
+#endif
+
+TEST_F(GraphTransformationTests, SwiGluProjectionFusionCudaFloat16PipelineParity) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) GTEST_SKIP() << "CUDA execution provider is not available";
+  auto build = [](ModelTestBuilder& builder) {
+    ProjectionOptions opts;
+    opts.decomposed = true;
+    BuildProjections(builder, opts);
+  };
+  auto check = [](InferenceSessionWrapper& session) {
+    // FinalizeSessionState may release graph initializer records after CUDA PrePack.
+    CheckProjectionPacking(session.GetGraph(), true, false);
+    for (const auto& node : session.GetGraph().Nodes()) {
+      if (node.OpType() == "MatMulNBits" || node.OpType() == "SwiGLU") {
+        EXPECT_EQ(node.GetExecutionProviderType(), kCudaExecutionProvider);
+      }
+    }
+  };
+  TransformerTester(build, check, TransformerLevel::Level1, TransformerLevel::Level2, 14, /*per_sample_tolerance=*/0.002, /*relative_per_sample_tolerance=*/0.001, nullptr, [](SessionOptions& options) { ASSERT_STATUS_OK(options.config_options.AddConfigEntry(
+                                                                                                                                                                                                              kOrtSessionOptionsCudaEnableSwiGluProjectionFusion, "1")); }, {}, std::move(cuda_ep));
 }
 
 #endif  // !defined(DISABLE_CONTRIB_OPS)
