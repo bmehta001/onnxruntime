@@ -10,7 +10,7 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
-#include <unordered_map>
+#include <string_view>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -24,12 +24,13 @@ double Elapsed(Clock::time_point start) {
   return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
 }
 
-Ort::SessionOptions Options(std::string layout) {
+Ort::SessionOptions Options(std::string layout, bool preserve_device = false) {
   Ort::SessionOptions so;
   so.SetIntraOpNumThreads(1).SetInterOpNumThreads(1);
   so.AddConfigEntry("session.intra_op.allow_spinning", "0");
   if (!layout.empty()) {
     so.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
+    if (preserve_device) so.AddConfigEntry("ep.webgpuexecutionprovider.preserveDevice", "1");
     so.AppendExecutionProvider("WebGPU", {{"powerPreference", "high-performance"}, {"preferredLayout", layout}});
   }
   return so;
@@ -42,9 +43,15 @@ std::vector<const char*> Pointers(const std::vector<Ort::AllocatedStringPtr>& na
 }
 
 int main(int argc, char** argv) {
-  if (argc < 3 || argc > 5) return 1;
-  const bool collect_profile = argc >= 4 && std::string(argv[3]) == "profile";
-  const std::string filter = argc == 5 ? argv[4] : "";
+  if (argc < 3 || argc > 6) return 1;
+  const std::string_view mode = argc >= 4 ? argv[3] : "timing";
+  const bool preserve_device = argc == 6;
+  if (preserve_device && std::string_view(argv[5]) != "--preserve-device") return 1;
+  const bool scan_profile = mode == "scan-profile";
+  const bool collect_profile = mode == "profile" || scan_profile;
+  const bool check_only = mode == "check";
+  if (!collect_profile && !check_only && mode != "timing") return 1;
+  const std::string_view filter = argc >= 5 ? argv[4] : "";
   const fs::path profiles(argv[2]);
   fs::create_directories(profiles);
   Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "webgpu-glue");
@@ -54,8 +61,11 @@ int main(int argc, char** argv) {
     const auto name = entry.path().stem().string();
     if (entry.path().extension() == ".onnx" &&
         name.find(filter) != std::string::npos &&
+        (!scan_profile || (name.starts_with("cumsum-1-") && name.ends_with("e0r0") &&
+                           name.find("-axis") == std::string::npos)) &&
         (name.find("-1-") != std::string::npos || name.starts_with("cumsum-6-")) &&
-        (!name.starts_with("cumsum-") || name.find("x257x1") != std::string::npos ||
+        (!name.starts_with("cumsum-") || name.find("-axis") != std::string::npos ||
+         name.find("x257x1") != std::string::npos ||
          name.find("x255x1") != std::string::npos || name.find("x256x1") != std::string::npos ||
          name.find("x521x3") != std::string::npos || name.find("x8192x1") != std::string::npos ||
          name.find("x257x4") != std::string::npos || name.find("x513x32") != std::string::npos)) {
@@ -63,7 +73,12 @@ int main(int argc, char** argv) {
     }
   }
   std::sort(paths.begin(), paths.end());
+  if (paths.empty()) {
+    std::cerr << "No models matched " << filter << std::endl;
+    return 2;
+  }
   bool log_adapter = true;
+  const int rounds = collect_profile || check_only ? 1 : 2;
   std::cout << "model,layout,round,create_us,first_run_us,median_us,p10_us,p90_us,max_abs_error,status" << std::endl;
   for (const auto& path : paths) {
     Ort::Session cpu(env, path.c_str(), Options(""));
@@ -91,12 +106,12 @@ int main(int argc, char** argv) {
       return s.Run(Ort::RunOptions{nullptr}, in.data(), inputs.data(), in.size(), out.data(), out.size());
     };
     const auto expected = invoke(cpu);
-    for (int round = 0; round < (collect_profile ? 1 : 2); ++round) {
+    for (int round = 0; round < rounds; ++round) {
       for (int l = 0; l < 2; ++l) {
         const std::string layout = ((round + l) % 2 == 0) ? "NHWC" : "NCHW";
         const auto key = path.stem().string() + "-" + layout;
         try {
-          auto so = Options(layout);
+          auto so = Options(layout, preserve_device);
           if (collect_profile) {
             const auto prefix = profiles / key;
             so.EnableProfiling(prefix.c_str());
@@ -118,7 +133,7 @@ int main(int argc, char** argv) {
           const auto actual = invoke(session);
           const auto first = Elapsed(begin);
           if (collect_profile) {
-            for (int i = 0; i < 2; ++i) invoke(session);
+            for (int i = 0; i < (scan_profile ? 30 : 2); ++i) invoke(session);
             session.EndProfilingAllocated(allocator);
             continue;
           }
@@ -149,20 +164,23 @@ int main(int argc, char** argv) {
             }
             max_error = std::max(max_error, error);
           }
-          for (int i = 0; i < 10; ++i) invoke(session);
-          std::vector<double> samples;
-          for (int i = 0; i < 31; ++i) {
-            const auto time = Clock::now();
-            invoke(session);
-            samples.push_back(Elapsed(time));
+          std::vector<double> samples(31, 0.0);
+          if (!check_only) {
+            for (int i = 0; i < 10; ++i) invoke(session);
+            for (double& sample : samples) {
+              const auto time = Clock::now();
+              invoke(session);
+              sample = Elapsed(time);
+            }
+            std::sort(samples.begin(), samples.end());
           }
-          std::sort(samples.begin(), samples.end());
           std::cout << path.stem().string() << ',' << layout << ',' << round << ',' << construction << ','
                     << first << ',' << samples[15] << ',' << samples[3] << ',' << samples[27] << ','
                     << max_error << ",ok" << std::endl;
         } catch (const std::exception& error) {
           std::cerr << key << ' ' << error.what() << std::endl;
           std::cout << path.stem().string() << ',' << layout << ',' << round << ",,,,,,,failed" << std::endl;
+          return 3;
         }
       }
     }

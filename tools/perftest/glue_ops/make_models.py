@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 """Generate fixed ONNX operator and short-graph fixtures without pip dependencies."""
 
+import argparse
 import struct
 
 from benchmark_paths import MODELS
@@ -55,7 +56,21 @@ def model(name, nodes, inputs, output, consts=()):
     (MODELS / f"{name}.onnx").write_bytes(field(1, 9) + field(7, graph) + field(8, field(2, 18)))
 
 
+def cumsum_models(dtype, tag, shape, axis):
+    for exclusive, reverse in ((0, 0), (0, 1), (1, 0), (1, 1)):
+        model(
+            f"cumsum-{dtype}-{tag}-e{exclusive}r{reverse}",
+            [node("CumSum", ["x", "axis"], "y", exclusive=exclusive, reverse=reverse)],
+            [("x", dtype, shape)],
+            ("y", dtype, shape),
+            [constant("axis", I64, (), (axis,))],
+        )
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--webgpu-axes", action="store_true", help="Include rank-1 and rank-4 CumSum fixtures")
+    args = parser.parse_args()
     MODELS.mkdir(parents=True, exist_ok=True)
     for dtype in (F32, F16):
         x = ("x", dtype, (1, 32, 32))
@@ -84,15 +99,11 @@ if __name__ == "__main__":
             (1, 513, 256),
             (128, 257, 4),
         ):
-            shape = (outer, width, inner)
-            for exclusive, reverse in ((0, 0), (0, 1), (1, 0), (1, 1)):
-                model(
-                    f"cumsum-{dtype}-{outer}x{width}x{inner}-e{exclusive}r{reverse}",
-                    [node("CumSum", ["x", "axis"], "y", exclusive=exclusive, reverse=reverse)],
-                    [("x", dtype, shape)],
-                    ("y", dtype, shape),
-                    [constant("axis", I64, (), (-2,))],
-                )
+            cumsum_models(dtype, f"{outer}x{width}x{inner}", (outer, width, inner), -2)
+        if args.webgpu_axes:
+            cumsum_models(dtype, "axis0-rank1", (701,), 0)
+            cumsum_models(dtype, "axis0-rank4", (521, 2, 3, 5), 0)
+            cumsum_models(dtype, "axisLast-rank4", (2, 3, 1, 257), -1)
     for n, c, h, w in ((1, 8, 8, 8), (4, 64, 64, 64)):
         shape = (n, c, h, w)
         suffix = "x".join(map(str, shape))

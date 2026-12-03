@@ -65,6 +65,38 @@ python "$tools\run_webgpu.py" --timeout 120 timing x255x1 x256x1 x257x1 x257x4 x
 python "$tools\run_webgpu.py" profile batchnorm where cumsum-1-1x257x1-e0r0 cumsum-1-1x8192x1-e0r0
 ```
 
+For the retained-device CumSum comparison, build the same Release WebGPU
+configuration for `8b2903f2bb` (quadratic), `1148d6f8fa` (256 threads), and
+`c9e9f1ee8a` (contiguous float32/int32, 64 threads with eight values each).
+Use the project commands above for each CMake directory and put the finished
+runner and its DLLs in a separate directory for each variant. With `$binary`
+mapping `quadratic`, `published`, and `refined` to those runner paths:
+
+```powershell
+python "$tools\make_models.py" --webgpu-axes
+python "$tools\run_webgpu.py" --binary $binary.refined --preserve-device check 'cumsum-1-axis' 'cumsum-6-axis'
+if ($LASTEXITCODE) { throw 'Refined axis checks failed' }
+foreach ($mode in 'scan-profile', 'timing') {
+  foreach ($round in 0, 1) {
+    $order = if ($round -eq 0) { 'quadratic', 'published', 'refined' } else { 'refined', 'published', 'quadratic' }
+    foreach ($variant in $order) {
+      python "$tools\run_webgpu.py" --timeout 300 --binary $binary[$variant] --preserve-device `
+        --output "$out\$variant-$round" $mode 'cumsum-'
+      if ($LASTEXITCODE) { throw "$variant $mode round $round failed" }
+    }
+  }
+}
+```
+
+Each timing batch has 352 rows: 88 models, two layout settings, and two
+sessions per model/layout. Host timings use 10 warmups and 31 measured
+inferences per session. Each `scan-profile` batch emits 16 traces (eight
+float32 inclusive-forward models, both layouts). Check the logged Dawn
+adapter and the trace node provider; take the median of the 30 calibrated
+CumSum dispatches after discarding the first. Host timings include input
+and output transfers, submission, and synchronization; dispatch times
+do not.
+
 For native OpenVINO, set `$ov` to an extracted official Windows SDK
 (tested with stable 2025.4.1). Activate the SDK and compile the probe from
 Developer PowerShell:
