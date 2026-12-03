@@ -76,6 +76,40 @@ TEST(LpNormalizationTest, L2Normalization) {
   L2Normalization<double>();
 }
 
+TEST(LpNormalizationTest, ParallelNormalizationRows) {
+  constexpr int64_t rows = 128;
+  constexpr int64_t columns = 1024;
+  vector<float> input(rows * columns);
+  for (size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<float>(static_cast<int>(i % 37) - 18);
+  }
+
+  for (int64_t p : {1, 2}) {
+    vector<float> expected(input.size());
+    for (int64_t row = 0; row < rows; ++row) {
+      double norm = 0;
+      for (int64_t column = 0; column < columns; ++column) {
+        const float value = input[row * columns + column];
+        norm += p == 1 ? std::abs(value) : static_cast<double>(value) * value;
+      }
+      if (p == 2) {
+        norm = std::sqrt(norm);
+      }
+      for (int64_t column = 0; column < columns; ++column) {
+        expected[row * columns + column] =
+            static_cast<float>(input[row * columns + column] / norm);
+      }
+    }
+
+    OpTester test("LpNormalization");
+    test.AddAttribute("axis", int64_t{1});
+    test.AddAttribute("p", p);
+    test.AddInput<float>("input", {rows, columns}, input);
+    test.AddOutput<float>("Y", {rows, columns}, expected);
+    test.Run();
+  }
+}
+
 template <typename T>
 void LpNormalizationZeroExtentAxis(int64_t p) {
   OpTester test("LpNormalization");
