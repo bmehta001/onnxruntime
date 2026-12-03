@@ -75,6 +75,42 @@ TEST(MeanVarianceNormalizationTest, DefaultAxes) {
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kDmlExecutionProvider});
 }
 
+TEST(MeanVarianceNormalizationTest, DefaultAxesMultithreaded) {
+  constexpr int64_t batch = 2, channels = 64, height = 64, width = 64;
+  constexpr size_t plane_size = height * width;
+  std::vector<float> input(batch * channels * plane_size);
+  for (size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<float>((i * 13) % 97) - 48.0f;
+  }
+
+  std::vector<float> expected(input.size());
+  for (int64_t channel = 0; channel < channels; ++channel) {
+    std::vector<float> channel_values;
+    channel_values.reserve(batch * plane_size);
+    for (int64_t n = 0; n < batch; ++n) {
+      const size_t offset = (n * channels + channel) * plane_size;
+      channel_values.insert(channel_values.end(), input.begin() + offset, input.begin() + offset + plane_size);
+    }
+
+    const auto mean_stdev = MeanStdev(channel_values);
+    Normalize(channel_values, mean_stdev, true);
+    for (int64_t n = 0; n < batch; ++n) {
+      const size_t offset = (n * channels + channel) * plane_size;
+      std::copy_n(channel_values.begin() + n * plane_size, plane_size, expected.begin() + offset);
+    }
+  }
+
+  OpTester test("MeanVarianceNormalization", 9);
+  test.AddInput<float>("input", {batch, channels, height, width}, input);
+  test.AddOutput<float>("output", {batch, channels, height, width}, expected);
+
+  SessionOptions session_options;
+  session_options.intra_op_param.thread_pool_size = 4;
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.emplace_back(DefaultCpuExecutionProvider());
+  test.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
 static void TestMeanVarianceNormalizationOverAllAxes(const std::vector<int64_t>& shape) {
   SCOPED_TRACE(MakeString("shape: ", TensorShape(shape)));
 

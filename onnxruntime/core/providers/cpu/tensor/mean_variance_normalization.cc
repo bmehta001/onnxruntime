@@ -84,22 +84,36 @@ std::optional<InlinedVector<size_t>> GetTransposePermutationIfNeeded(gsl::span<c
 // X is the input and Y is the output.
 Status ComputeMeanVarianceNormalization2D(size_t M, size_t N,
                                           gsl::span<const float> X, gsl::span<float> Y,
-                                          bool normalize_variance) {
+                                          bool normalize_variance, concurrency::ThreadPool* tp) {
   ORT_RETURN_IF_NOT(X.size() == M * N && X.size() == Y.size(), "X and Y must both have M * N elements.");
 
-  const auto idx_M = narrow<Eigen::Index>(M), idx_N = narrow<Eigen::Index>(N);
-  // Note: Eigen arrays have column-major storage by default, so we specify N rows x M columns.
-  ConstEigenArrayMap<float> X_array(X.data(), idx_N, idx_M);
-  EigenArrayMap<float> Y_array(Y.data(), idx_N, idx_M);
+  const auto idx_M = narrow<std::ptrdiff_t>(M);
+  const auto idx_N = narrow<Eigen::Index>(N);
 
-  // for each column, compute Y = X - E[X]
-  Y_array = X_array.rowwise() - X_array.colwise().mean();
+  const auto normalize_columns = [&](std::ptrdiff_t first, std::ptrdiff_t last) {
+    const auto num_columns = narrow<Eigen::Index>(last - first);
+    const size_t offset = static_cast<size_t>(first) * N;
+    // Eigen arrays are column-major, so each column is a contiguous set of N values.
+    ConstEigenArrayMap<float> X_array(X.data() + offset, idx_N, num_columns);
+    EigenArrayMap<float> Y_array(Y.data() + offset, idx_N, num_columns);
 
-  if (normalize_variance) {
-    // for each column, compute Y' = (X - E[X]) / ( E[ (X - E[X])^2 ] )^(1/2)
-    //   we start with Y = X - E[X],
-    //   so Y' = Y / ( E[ Y^2 ] )^(1/2)
-    Y_array = (Y_array.rowwise() / (Y_array.square().colwise().mean().sqrt())).eval();
+    // for each column, compute Y = X - E[X]
+    Y_array = X_array.rowwise() - X_array.colwise().mean();
+
+    if (normalize_variance) {
+      // for each column, compute Y' = Y / ( E[ Y^2 ] )^(1/2)
+      Y_array = (Y_array.rowwise() / (Y_array.square().colwise().mean().sqrt())).eval();
+    }
+  };
+
+  if (idx_M > 1 && concurrency::ThreadPool::DegreeOfParallelism(tp) > 1) {
+    const double bytes_per_column = static_cast<double>(N) * sizeof(float);
+    const TensorOpCost cost{bytes_per_column * (normalize_variance ? 3 : 1),
+                            bytes_per_column * (normalize_variance ? 2 : 1),
+                            static_cast<double>(N) * (normalize_variance ? 8 : 3)};
+    concurrency::ThreadPool::TryParallelFor(tp, idx_M, cost, normalize_columns);
+  } else {
+    normalize_columns(0, idx_M);
   }
 
   return Status::OK();
@@ -147,6 +161,8 @@ Status MeanVarianceNormalization::Compute(OpKernelContext* context) const {
 
   const auto transpose_permutation = GetTransposePermutationIfNeeded(normalized_axes, rank);
   const bool is_transpose_required = transpose_permutation.has_value();
+  auto* tp = context->GetOperatorThreadPool();
+  auto* transpose_tp = concurrency::ThreadPool::DegreeOfParallelism(tp) > 1 ? tp : nullptr;
 
   // intermediate tensors if transposing is necessary
   Tensor transposed_input;
@@ -166,7 +182,8 @@ Status MeanVarianceNormalization::Compute(OpKernelContext* context) const {
 
     transposed_input = Tensor{input.DataType(), compute_shape, alloc};
 
-    ORT_RETURN_IF_ERROR(TransposeBase::DoTranspose(*transpose_permutation, input, transposed_input));
+    ORT_RETURN_IF_ERROR(
+        TransposeBase::DoTranspose(*transpose_permutation, input, transposed_input, nullptr, transpose_tp));
 
     transposed_result = Tensor{input.DataType(), compute_shape, alloc};
   }
@@ -182,11 +199,12 @@ Status MeanVarianceNormalization::Compute(OpKernelContext* context) const {
                                  ? transposed_result.MutableDataAsSpan<float>()
                                  : output.MutableDataAsSpan<float>();
 
-  ORT_RETURN_IF_ERROR(ComputeMeanVarianceNormalization2D(M, N, X, Y, normalize_variance_));
+  ORT_RETURN_IF_ERROR(ComputeMeanVarianceNormalization2D(M, N, X, Y, normalize_variance_, tp));
 
   if (is_transpose_required) {
     const auto inverted_permutation = InvertPerm(*transpose_permutation);
-    ORT_RETURN_IF_ERROR(TransposeBase::DoTranspose(inverted_permutation, transposed_result, output));
+    ORT_RETURN_IF_ERROR(
+        TransposeBase::DoTranspose(inverted_permutation, transposed_result, output, nullptr, transpose_tp));
   }
 
   return Status::OK();
