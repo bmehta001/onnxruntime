@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <type_traits>
 
 #include <gsl/gsl>
@@ -10,6 +11,7 @@
 #include "core/framework/element_type_lists.h"
 #include "core/framework/math.h"
 #include "core/framework/op_kernel.h"
+#include "core/platform/threadpool.h"
 #include "core/providers/op_kernel_type_control.h"
 #include "core/util/math.h"
 
@@ -50,34 +52,52 @@ ONNX_CPU_OPERATOR_KERNEL(
 namespace sign_internal {
 template <class T>
 struct CallSignImpl {
-  void operator()(const Tensor* input, Tensor* output) const {
-    EigenMap<T>(*output) = EigenMap<T>(*input).array().cwiseSign();
+  void operator()(const Tensor* input, Tensor* output, concurrency::ThreadPool* tp) const {
+    const auto* input_data = input->Data<T>();
+    auto* output_data = output->MutableData<T>();
+    const auto size = onnxruntime::narrow<std::ptrdiff_t>(input->Shape().Size());
+    const TensorOpCost cost{static_cast<double>(sizeof(T)), static_cast<double>(sizeof(T)), 2.0};
+    concurrency::ThreadPool::TryParallelFor(
+        tp, size, cost, [input_data, output_data](std::ptrdiff_t first, std::ptrdiff_t last) {
+          EigenVectorMap<T>(output_data + first, last - first) =
+              ConstEigenVectorMap<T>(input_data + first, last - first).array().cwiseSign();
+        });
   }
 };
 
 template <>
 struct CallSignImpl<MLFloat16> {
-  void operator()(const Tensor* input, Tensor* output) const {
-    auto span = input->DataAsSpan<MLFloat16>();
+  void operator()(const Tensor* input, Tensor* output, concurrency::ThreadPool* tp) const {
+    const auto* input_data = input->Data<MLFloat16>();
     auto output_data = output->MutableData<MLFloat16>();
-    std::transform(span.begin(), span.end(), output_data, [](const MLFloat16& val) {
-      // Return 0 as TF does for NaN.
-      if (val.IsNaNOrZero()) return MLFloat16::Zero;
-      return (val.IsNegative()) ? MLFloat16::MinusOne : MLFloat16::One;
-    });
+    const auto size = onnxruntime::narrow<std::ptrdiff_t>(input->Shape().Size());
+    const TensorOpCost cost{static_cast<double>(sizeof(MLFloat16)), static_cast<double>(sizeof(MLFloat16)), 2.0};
+    concurrency::ThreadPool::TryParallelFor(
+        tp, size, cost, [input_data, output_data](std::ptrdiff_t first, std::ptrdiff_t last) {
+          std::transform(input_data + first, input_data + last, output_data + first, [](const MLFloat16& val) {
+            // Return 0 as TF does for NaN.
+            if (val.IsNaNOrZero()) return MLFloat16::Zero;
+            return (val.IsNegative()) ? MLFloat16::MinusOne : MLFloat16::One;
+          });
+        });
   }
 };
 
 template <>
 struct CallSignImpl<BFloat16> {
-  void operator()(const Tensor* input, Tensor* output) const {
-    auto span = input->DataAsSpan<BFloat16>();
+  void operator()(const Tensor* input, Tensor* output, concurrency::ThreadPool* tp) const {
+    const auto* input_data = input->Data<BFloat16>();
     auto output_data = output->MutableData<BFloat16>();
-    std::transform(span.begin(), span.end(), output_data, [](const BFloat16& val) {
-      // Return 0 as TF does for NaN.
-      if (val.IsNaNOrZero()) return BFloat16::Zero;
-      return (val.IsNegative()) ? BFloat16::MinusOne : BFloat16::One;
-    });
+    const auto size = onnxruntime::narrow<std::ptrdiff_t>(input->Shape().Size());
+    const TensorOpCost cost{static_cast<double>(sizeof(BFloat16)), static_cast<double>(sizeof(BFloat16)), 2.0};
+    concurrency::ThreadPool::TryParallelFor(
+        tp, size, cost, [input_data, output_data](std::ptrdiff_t first, std::ptrdiff_t last) {
+          std::transform(input_data + first, input_data + last, output_data + first, [](const BFloat16& val) {
+            // Return 0 as TF does for NaN.
+            if (val.IsNaNOrZero()) return BFloat16::Zero;
+            return (val.IsNegative()) ? BFloat16::MinusOne : BFloat16::One;
+          });
+        });
   }
 };
 }  // namespace sign_internal
@@ -90,7 +110,7 @@ Status Sign::Compute(OpKernelContext* ctx) const {
 
   const auto dtype = input->GetElementType();
   utils::MLTypeCallDispatcherFromTypeList<EnabledSignDataTypes> t_disp(dtype);
-  t_disp.Invoke<CallSignImpl>(input, output);
+  t_disp.Invoke<CallSignImpl>(input, output, ctx->GetOperatorThreadPool());
 
   return Status::OK();
 }

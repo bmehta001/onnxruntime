@@ -202,22 +202,30 @@ TEST(MathOpTest, Sign_MLFloat16) {
   test.Run(OpTester::ExpectResult::kExpectSuccess);
 }
 
-// Currently BFloat16 is not enabled for Sign kernel
-// TEST(MathOpTest, Sign_BFloat16) {
-//  using namespace test_sign_internal;
-//  OpTester test("Sign", 9);
-//
-//  std::vector<int64_t> input_dims{7};
-//  std::vector<BFloat16> input;
-//  GenerateSequence<BFloat16>(std::back_inserter(input));
-//  ASSERT_EQ(input.size(), 7U);
-//  test.AddInput<BFloat16>("input", input_dims, input);
-//
-//  std::vector<BFloat16> output;
-//  TestImpl<BFloat16>(input.cbegin(), input.cend(), std::back_inserter(output));
-//  test.AddOutput<BFloat16>("output", input_dims, output);
-//  test.Run(OpTester::ExpectResult::kExpectSuccess);
-//}
+template <typename T>
+void SignParallelLarge() {
+  using namespace test_sign_internal;
+  constexpr int64_t size = 1 << 20;
+  std::vector<T> input(size);
+  for (size_t i = 0; i < input.size(); ++i) {
+    input[i] = make_type<T, int>::make(static_cast<int>(i % 7) - 3);
+  }
+
+  std::vector<T> output;
+  output.reserve(input.size());
+  TestImpl<T>(input.cbegin(), input.cend(), std::back_inserter(output));
+
+  OpTester test("Sign", 13);
+  test.AddInput<T>("input", {size}, input);
+  test.AddOutput<T>("output", {size}, output);
+  test.Run(OpTester::ExpectResult::kExpectSuccess);
+}
+
+TEST(MathOpTest, Sign_ParallelLarge) {
+  SignParallelLarge<float>();
+  SignParallelLarge<MLFloat16>();
+  SignParallelLarge<BFloat16>();
+}
 
 #if defined(USE_CUDA) || defined(USE_DNNL)
 TEST(MathOpTest, Sign_bfloat16) {
