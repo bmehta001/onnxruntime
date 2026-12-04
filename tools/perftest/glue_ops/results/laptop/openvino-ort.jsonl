@@ -1,0 +1,68 @@
+{"device": "GPU.0", "model": "batchnorm-1-1x8x8x8", "status": "ok", "compile_us": 655867.2, "first_infer_us": 15171.1, "median_us": 4989.5, "p10_us": 2986.0, "p90_us": 8721.2, "max_abs_error": 1.430511474609375e-06, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "NPU", "model": "batchnorm-1-1x8x8x8", "status": "failed", "failure": "ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY"}
+{"device": "NPU", "model": "batchnorm-1-4x64x64x64", "status": "failed", "failure": "ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY"}
+{"device": "GPU.0", "model": "batchnorm-1-4x64x64x64", "status": "ok", "compile_us": 444402.3, "first_infer_us": 16356.3, "median_us": 8246.5, "p10_us": 5768.5, "p90_us": 11764.5, "max_abs_error": 2.4139881134033203e-06, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "GPU.0", "model": "batchnorm-10-1x8x8x8", "status": "ok", "compile_us": 532116.4, "first_infer_us": 8989.7, "median_us": 4354.1, "p10_us": 2943.3, "p90_us": 9600.4, "max_abs_error": 0.0, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "NPU", "model": "batchnorm-10-1x8x8x8", "status": "failed", "failure": "ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY"}
+{"device": "NPU", "model": "batchnorm-10-4x64x64x64", "status": "failed", "failure": "ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY"}
+{"device": "GPU.0", "model": "batchnorm-10-4x64x64x64", "status": "ok", "compile_us": 712683.7, "first_infer_us": 35263.4, "median_us": 19941.2, "p10_us": 14590.1, "p90_us": 30479.1, "max_abs_error": 0.0, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "GPU.0", "model": "cast-1-1x8x8x8", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "NPU", "model": "cast-1-1x8x8x8", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "NPU", "model": "cast-1-4x64x64x64", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "GPU.0", "model": "cast-1-4x64x64x64", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "GPU.0", "model": "cast-10-1x8x8x8", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "NPU", "model": "cast-10-1x8x8x8", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "NPU", "model": "cast-10-4x64x64x64", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "GPU.0", "model": "cast-10-4x64x64x64", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "GPU.0", "model": "cumsum-1-1024x257x1-e0r0", "status": "ok", "compile_us": 1084379.9, "first_infer_us": 31007.1, "median_us": 29446.0, "p10_us": 23261.6, "p90_us": 44374.9, "max_abs_error": 0.007668018341064453, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "NPU", "model": "cumsum-1-1024x257x1-e0r0", "status": "failed", "failure": "ZE_RESULT_ERROR_UNKNOWN"}
+{"device": "GPU.0", "model": "cumsum-1-1x257x1-e0r0", "status": "ok", "compile_us": 672155.6, "first_infer_us": 20509.2, "median_us": 20238.1, "p10_us": 14221.1, "p90_us": 32292.4, "max_abs_error": 0.0009591579437255859, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "NPU", "model": "cumsum-1-1x257x1-e0r0", "status": "failed", "failure": "ZE_RESULT_ERROR_UNKNOWN"}
+{"device": "NPU", "model": "cumsum-1-1x521x3-e1r1", "status": "failed", "failure": "ZE_RESULT_ERROR_UNKNOWN"}
+{"device": "GPU.0", "model": "cumsum-1-1x521x3-e1r1", "status": "ok", "compile_us": 565453.5, "first_infer_us": 24734.2, "median_us": 12320.2, "p10_us": 9184.9, "p90_us": 16465.7, "max_abs_error": 0.005480766296386719, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "GPU.0", "model": "cumsum-6-1024x257x1-e0r0", "status": "ok", "compile_us": 481322.3, "first_infer_us": 14923.5, "median_us": 9889.1, "p10_us": 7643.4, "p90_us": 12782.8, "max_abs_error": 0.0, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "NPU", "model": "cumsum-6-1024x257x1-e0r0", "status": "failed", "failure": "ZE_RESULT_ERROR_INVALID_ARGUMENT"}
+{"device": "GPU.0", "model": "cumsum-6-1x257x1-e0r0", "status": "ok", "compile_us": 781612.3, "first_infer_us": 17119.3, "median_us": 8021.6, "p10_us": 6127.4, "p90_us": 11705.5, "max_abs_error": 0.0, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "NPU", "model": "cumsum-6-1x257x1-e0r0", "status": "failed", "failure": "ZE_RESULT_ERROR_INVALID_ARGUMENT"}
+{"device": "NPU", "model": "cumsum-6-1x521x3-e1r1", "status": "failed", "failure": "ZE_RESULT_ERROR_INVALID_ARGUMENT"}
+{"device": "GPU.0", "model": "cumsum-6-1x521x3-e1r1", "status": "ok", "compile_us": 425346.4, "first_infer_us": 12302.7, "median_us": 4287.2, "p10_us": 2885.0, "p90_us": 9269.2, "max_abs_error": 0.0, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "GPU.0", "model": "glue-graph-1-1x8x8x8", "status": "ok", "compile_us": 821413.5, "first_infer_us": 47300.7, "median_us": 26269.9, "p10_us": 14164.4, "p90_us": 50202.3, "max_abs_error": 6.103515625e-05, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "NPU", "model": "glue-graph-1-1x8x8x8", "status": "failed", "failure": "ZE_RESULT_ERROR_INVALID_ARGUMENT"}
+{"device": "NPU", "model": "glue-graph-1-4x64x64x64", "status": "failed", "failure": "ZE_RESULT_ERROR_INVALID_ARGUMENT"}
+{"device": "GPU.0", "model": "glue-graph-1-4x64x64x64", "status": "ok", "compile_us": 453841.4, "first_infer_us": 19196.4, "median_us": 7581.4, "p10_us": 6639.5, "p90_us": 10164.8, "max_abs_error": 0.000244140625, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "GPU.0", "model": "glue-graph-10-1x8x8x8", "status": "ok", "compile_us": 726000.0, "first_infer_us": 43959.9, "median_us": 23437.1, "p10_us": 12301.2, "p90_us": 54254.0, "max_abs_error": 1.4007091522216797e-06, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "NPU", "model": "glue-graph-10-1x8x8x8", "status": "failed", "failure": "ZE_RESULT_ERROR_INVALID_ARGUMENT"}
+{"device": "NPU", "model": "glue-graph-10-4x64x64x64", "status": "failed", "failure": "ZE_RESULT_ERROR_INVALID_ARGUMENT"}
+{"device": "GPU.0", "model": "glue-graph-10-4x64x64x64", "status": "ok", "compile_us": 592012.4, "first_infer_us": 28464.4, "median_us": 14849.7, "p10_us": 9914.6, "p90_us": 26219.3, "max_abs_error": 2.4139881134033203e-06, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "GPU.0", "model": "instancenorm-1-1x8x8x8", "status": "ok", "compile_us": 591248.1, "first_infer_us": 7498.2, "median_us": 4110.9, "p10_us": 3204.9, "p90_us": 8107.2, "max_abs_error": 0.0020477771759033203, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "NPU", "model": "instancenorm-1-1x8x8x8", "status": "failed", "failure": "ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY"}
+{"device": "NPU", "model": "instancenorm-1-4x64x64x64", "status": "failed", "failure": "ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY"}
+{"device": "GPU.0", "model": "instancenorm-1-4x64x64x64", "status": "ok", "compile_us": 392352.5, "first_infer_us": 16716.7, "median_us": 8505.7, "p10_us": 5846.1, "p90_us": 14127.6, "max_abs_error": 0.004162788391113281, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "GPU.0", "model": "instancenorm-10-1x8x8x8", "status": "ok", "compile_us": 474918.1, "first_infer_us": 5902.9, "median_us": 5425.5, "p10_us": 3362.8, "p90_us": 7577.6, "max_abs_error": 0.001953125, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "NPU", "model": "instancenorm-10-1x8x8x8", "status": "failed", "failure": "ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY"}
+{"device": "NPU", "model": "instancenorm-10-4x64x64x64", "status": "failed", "failure": "ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY"}
+{"device": "GPU.0", "model": "instancenorm-10-4x64x64x64", "status": "ok", "compile_us": 508019.7, "first_infer_us": 19653.0, "median_us": 28227.6, "p10_us": 14806.4, "p90_us": 44145.5, "max_abs_error": 0.00390625, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "GPU.0", "model": "matmul-control-1", "status": "ok", "compile_us": 22194435.1, "first_infer_us": 7718.4, "median_us": 3648.3, "p10_us": 3029.7, "p90_us": 5201.0, "max_abs_error": 0.0002618134021759033, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "NPU", "model": "matmul-control-1", "status": "failed", "failure": "ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY"}
+{"device": "NPU", "model": "matmul-control-10", "status": "failed", "failure": "ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY"}
+{"device": "GPU.0", "model": "matmul-control-10", "status": "ok", "compile_us": 10153207.7, "first_infer_us": 22760.5, "median_us": 18745.7, "p10_us": 12036.0, "p90_us": 43748.9, "max_abs_error": 0.000244140625, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "GPU.0", "model": "pad-1-1x8x8x8", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "NPU", "model": "pad-1-1x8x8x8", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "NPU", "model": "pad-1-4x64x64x64", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "GPU.0", "model": "pad-1-4x64x64x64", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "GPU.0", "model": "pad-10-1x8x8x8", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "NPU", "model": "pad-10-1x8x8x8", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "NPU", "model": "pad-10-4x64x64x64", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "GPU.0", "model": "pad-10-4x64x64x64", "status": "failed", "failure": "ORT_CPU_FALLBACK_DISABLED"}
+{"device": "GPU.0", "model": "relu-control-1", "status": "ok", "compile_us": 5433485.6, "first_infer_us": 12699.5, "median_us": 3551.0, "p10_us": 2651.2, "p90_us": 8848.0, "max_abs_error": 0.0, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "NPU", "model": "relu-control-1", "status": "failed", "failure": "ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY"}
+{"device": "NPU", "model": "relu-control-10", "status": "failed", "failure": "ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY"}
+{"device": "GPU.0", "model": "relu-control-10", "status": "ok", "compile_us": 4230197.9, "first_infer_us": 7956.9, "median_us": 3549.4, "p10_us": 2829.9, "p90_us": 8166.8, "max_abs_error": 0.0, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "GPU.0", "model": "where-1-1x8x8x8", "status": "ok", "compile_us": 518171.8, "first_infer_us": 20351.3, "median_us": 5930.2, "p10_us": 4863.5, "p90_us": 10683.9, "max_abs_error": 7.095932960510254e-05, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "NPU", "model": "where-1-1x8x8x8", "status": "failed", "failure": "ZE_RESULT_ERROR_INVALID_ARGUMENT"}
+{"device": "NPU", "model": "where-1-4x64x64x64", "status": "failed", "failure": "ZE_RESULT_ERROR_INVALID_ARGUMENT"}
+{"device": "GPU.0", "model": "where-1-4x64x64x64", "status": "ok", "compile_us": 489083.4, "first_infer_us": 47311.8, "median_us": 9935.8, "p10_us": 7295.7, "p90_us": 13229.1, "max_abs_error": 0.00012201070785522461, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "GPU.0", "model": "where-10-1x8x8x8", "status": "ok", "compile_us": 503831.4, "first_infer_us": 15244.5, "median_us": 6329.3, "p10_us": 4624.6, "p90_us": 12159.8, "max_abs_error": 0.0, "providers": ["OpenVINOExecutionProvider"]}
+{"device": "NPU", "model": "where-10-1x8x8x8", "status": "failed", "failure": "ZE_RESULT_ERROR_INVALID_ARGUMENT"}
+{"device": "NPU", "model": "where-10-4x64x64x64", "status": "failed", "failure": "ZE_RESULT_ERROR_INVALID_ARGUMENT"}
+{"device": "GPU.0", "model": "where-10-4x64x64x64", "status": "ok", "compile_us": 320006.6, "first_infer_us": 13941.8, "median_us": 8558.8, "p10_us": 5772.8, "p90_us": 16140.0, "max_abs_error": 0.0, "providers": ["OpenVINOExecutionProvider"]}

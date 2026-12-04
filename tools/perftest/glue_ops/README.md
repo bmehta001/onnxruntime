@@ -1,9 +1,15 @@
-# Glue-op profiling on Windows
+# Glue-op profiling
+
+For a fresh GPU VM, start with the [VM handoff](VM_HANDOFF.md). It pins the
+source revisions, covers Linux and Windows source builds, and describes the
+portable A/B runner for real model corpora. The [laptop results](results/laptop/README.md)
+record the measurements and limitations to carry forward.
 
 These standalone tools generate fixed ONNX models and measure Where, Pad, Cast,
 CumSum, InstanceNormalization, BatchNormalization, and a short composition.
 They do not change the normal ONNX Runtime build. Run one accelerator suite at
-a time. Do not compare profiled latency with unprofiled latency.
+a time. Do not compare profiled latency with unprofiled latency. The commands
+below reproduce the original Windows-specific probes.
 
 From the repository root in PowerShell:
 
