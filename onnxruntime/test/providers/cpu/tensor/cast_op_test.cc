@@ -678,6 +678,70 @@ TEST(CastOpTest, UInt4x2ToMLFloat16) {
   TestCastOp(gsl::make_span(uint4x2_input), gsl::make_span(expected_float16_output), shape);
 }
 
+// The default BFloat16 checker compares with a tolerance, so verify the CPU float -> BFloat16 conversion bit for bit:
+// round to nearest even, and NaN becomes a sign-preserving quiet NaN.
+TEST(CastOpTest, FloatToBFloat16BitExact) {
+  // Expected bits for the edge cases are written out independently of the round-to-nearest-even formula.
+  const std::vector<std::pair<uint32_t, uint16_t>> edge_cases{
+      {0x00000000u, 0x0000}, {0x80000000u, 0x8000},  // +-0
+      {0x3F808000u, 0x3F80},
+      {0x3F818000u, 0x3F82},  // ties round to even, down then up
+      {0x3F808001u, 0x3F81},
+      {0x3F807FFFu, 0x3F80},  // just above and below a tie
+      {0x7F7FFFFFu, 0x7F80},
+      {0xFF7FFFFFu, 0xFF80},  // largest finite rounds to +-inf
+      {0x7F800000u, 0x7F80},
+      {0xFF800000u, 0xFF80},  // +-inf
+      {0x7F800001u, 0x7FC0},
+      {0xFF800001u, 0xFFC0},  // signaling NaNs keep their sign
+      {0x7FFFFFFFu, 0x7FC0},
+      {0xFFC12345u, 0xFFC0},  // payloads are dropped
+      {0x00008000u, 0x0000},
+      {0x00018000u, 0x0002},  // subnormal ties
+      {0x807FFFFFu, 0x8080},  // largest subnormal rounds up to the smallest normal
+  };
+  auto reference = [](uint32_t bits) -> uint16_t {
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
+      return (bits & 0x80000000u) ? 0xFFC0 : 0x7FC0;
+    }
+    return static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+  };
+
+  std::vector<uint32_t> bits;
+  std::vector<uint16_t> expected;
+  for (const auto& [input_bits, output_bits] : edge_cases) {
+    bits.push_back(input_bits);
+    expected.push_back(output_bits);
+  }
+  // Enough elements to split across the thread pool, sweeping a wide range of bit patterns.
+  constexpr uint32_t kSweep = 1u << 18;
+  for (uint32_t i = 0; i < kSweep; ++i) {
+    bits.push_back(i * 16411u + (i << 20));
+    expected.push_back(reference(bits.back()));
+  }
+
+  std::vector<float> input(bits.size());
+  std::memcpy(input.data(), bits.data(), bits.size() * sizeof(uint32_t));
+
+  OpTester test("Cast", 21);
+  test.AddAttribute<int64_t>("to", utils::ToTensorProtoElementType<BFloat16>());
+  const std::vector<int64_t> dims{static_cast<int64_t>(input.size())};
+  test.AddInput<float>("input", dims, input);
+  // Placeholder values; the verifier below checks the bits.
+  test.AddOutput<BFloat16>("output", dims, std::vector<BFloat16>(input.size()));
+  test.SetCustomOutputVerifier([&expected](const std::vector<OrtValue>& fetches, const std::string&) {
+    ASSERT_EQ(fetches.size(), 1u);
+    const auto output = fetches[0].Get<Tensor>().DataAsSpan<BFloat16>();
+    ASSERT_EQ(output.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      ASSERT_EQ(output[i].val, expected[i]) << "i: " << i;
+    }
+  });
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
 TEST(CastOpTest, Int4x2ToBFloat16) {
   // GIVEN
   const std::vector<int64_t> shape{2, 2, 2};
