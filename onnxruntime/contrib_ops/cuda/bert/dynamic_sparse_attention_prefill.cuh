@@ -88,6 +88,30 @@ __device__ __forceinline__ void MmaFp16(float (&c)[4], const uint32_t (&a)[4], u
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+// MMA and probability packing for the 16-bit cache type of DynamicSparseAttentionFp16TcKernel.
+template <typename CacheT>
+struct TcCacheTraits;
+
+template <>
+struct TcCacheTraits<__half> {
+  using Pair = __half2;
+  static __device__ __forceinline__ void Mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    MmaFp16(c, a, b0, b1);
+  }
+  static __device__ __forceinline__ Pair Pack(float x, float y) { return __floats2half2_rn(x, y); }
+  static __device__ __forceinline__ float2 Unpack(Pair v) { return __half22float2(v); }
+};
+
+template <>
+struct TcCacheTraits<__nv_bfloat16> {
+  using Pair = __nv_bfloat162;
+  static __device__ __forceinline__ void Mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    MmaBf16(c, a, b0, b1);
+  }
+  static __device__ __forceinline__ Pair Pack(float x, float y) { return __floats2bfloat162_rn(x, y); }
+  static __device__ __forceinline__ float2 Unpack(Pair v) { return __bfloat1622float2(v); }
+};
+
 __device__ __forceinline__ uint4 ConvertBf16x8ToFp16(uint4 v) {
   const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&v.x);
   const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&v.y);
@@ -439,11 +463,13 @@ constexpr size_t kFp16TcTile64SplitKSharedBytes = Fp16TcSharedBytes(64, true);
 // With kCandTile=32 (~35.7 KB prefill / ~37.0 KB decode shared memory), two CTAs reside per SM concurrently on
 // 100 KB/SM GPUs (SM 8.6 / 8.9 / 12.0 / 12.1), doubling concurrent cp.async KV gathers and eliminating the scalar
 // GroupedDecode fallback. With kSplitK=true, probabilities are split into P_hi + P_residual (~22 mantissa bits).
-template <bool kSplitK, int kCandTile>
+// CacheT = __nv_bfloat16 runs the same pipeline over a native BF16 cache with a BF16 query and BF16 MMAs; its split
+// probabilities keep ~16 mantissa bits. The shared-memory sizes are identical since both cache types are 16-bit.
+template <bool kSplitK, int kCandTile, typename CacheT = __half>
 __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKernel(
     const __nv_bfloat16* __restrict__ query,
-    const __half* __restrict__ key,
-    const __half* __restrict__ value,
+    const CacheT* __restrict__ key,
+    const CacheT* __restrict__ value,
     const int32_t* __restrict__ selected_indices,
     const int32_t* __restrict__ selected_counts,
     const int32_t* __restrict__ seqlens_k,
@@ -461,18 +487,21 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   static_assert(kCandTile == 32 || kCandTile == 64, "kCandTile must be 32 or 64");
   constexpr int kCandPStride = kCandTile + 8;
-  constexpr size_t kCandKBytes = static_cast<size_t>(kCandTile) * kRowStride * sizeof(__half);
-  constexpr float kProbScale = 32768.0f;
+  constexpr size_t kCandKBytes = static_cast<size_t>(kCandTile) * kRowStride * sizeof(CacheT);
+  using Traits = TcCacheTraits<CacheT>;
+  using Pair2 = typename Traits::Pair;
+  // FP16 probabilities are scaled away from the subnormal range; BF16 shares FP32's exponent range.
+  constexpr float kProbScale = std::is_same_v<CacheT, __half> ? 32768.0f : 1.0f;
   constexpr float kProbInvScale = 1.0f / kProbScale;
 
   extern __shared__ __align__(16) unsigned char smem_raw[];
-  __half* sK = reinterpret_cast<__half*>(smem_raw);
-  __half* sQ = sK;
-  __half* sV = reinterpret_cast<__half*>(smem_raw + kCandKBytes);
+  CacheT* sK = reinterpret_cast<CacheT*>(smem_raw);
+  CacheT* sQ = sK;
+  CacheT* sV = reinterpret_cast<CacheT*>(smem_raw + kCandKBytes);
   int32_t* sIdx = reinterpret_cast<int32_t*>(smem_raw + 2 * kCandKBytes);
   float* sM = reinterpret_cast<float*>(sIdx + 3 * kCandTile);
-  __half* sP = reinterpret_cast<__half*>(sM + kMaxGroup * 4);
-  [[maybe_unused]] __half* sPResidual = sP + kMaxGroup * kCandPStride;
+  CacheT* sP = reinterpret_cast<CacheT*>(sM + kMaxGroup * 4);
+  [[maybe_unused]] CacheT* sPResidual = sP + kMaxGroup * kCandPStride;
 
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -492,8 +521,8 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   const int count = valid_length ? max(0, min(selected_counts[row], max_selected)) : 0;
   const int32_t* row_indices = selected_indices + static_cast<int64_t>(row) * max_selected;
   const int64_t kv_head_offset = (static_cast<int64_t>(batch) * kv_num_heads + kv_head) * capacity * kHeadDim;
-  const __half* key_base = key + kv_head_offset;
-  const __half* value_base = value + kv_head_offset;
+  const CacheT* key_base = key + kv_head_offset;
+  const CacheT* value_base = value + kv_head_offset;
 
   int tile_begin = 0;
   int tiles = (count + kCandTile - 1) / kCandTile;
@@ -513,8 +542,8 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
     }
   }
 
-  const __half* query_group =
-      reinterpret_cast<const __half*>(query) + (static_cast<int64_t>(row) * num_heads + kv_head * group) * kHeadDim;
+  const CacheT* query_group =
+      reinterpret_cast<const CacheT*>(query) + (static_cast<int64_t>(row) * num_heads + kv_head * group) * kHeadDim;
   for (int i = tid; i < kMaxGroup * (kHeadDim / 8); i += kThreads) {
     const int r = i / (kHeadDim / 8);
     const int c = (i % (kHeadDim / 8)) * 8;
@@ -549,14 +578,14 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
   const uint32_t k_smem_base = SmemAddr(sK);
   const uint32_t v_smem_base = SmemAddr(sV);
 
-  auto issue_tile_half = [&](uint32_t smem_base, const __half* base, int idx_buf) {
+  auto issue_tile_half = [&](uint32_t smem_base, const CacheT* base, int idx_buf) {
 #pragma unroll
     for (int it = 0; it < kCandTile / 4; ++it) {
       const int cand = it * 4 + warp;
       const int index = sIdx[idx_buf * kCandTile + cand];
       const bool valid = index >= 0;
       const int64_t source = static_cast<int64_t>(valid ? index : 0) * kHeadDim + lane * 8;
-      const uint32_t offset = static_cast<uint32_t>(cand * kRowStride + lane * 8) * sizeof(__half);
+      const uint32_t offset = static_cast<uint32_t>(cand * kRowStride + lane * 8) * sizeof(CacheT);
       CpAsync16Fp16Zfill(smem_base + offset, base + source, valid);
     }
   };
@@ -599,7 +628,7 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
       for (int k = 0; k < 16; ++k) {
         uint32_t b[2];
         LdmatrixX2Fp16(b, sK + (warp * 8 + (lane & 7)) * kRowStride + k * 16 + ((lane >> 3) & 1) * 8);
-        MmaFp16(acc_s, qf[k], b[0], b[1]);
+        Traits::Mma(acc_s, qf[k], b[0], b[1]);
       }
 
       const int cbase = warp * 8 + 2 * t;
@@ -643,17 +672,17 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
       const float x01 = p01 * kProbScale;
       const float x10 = p10 * kProbScale;
       const float x11 = p11 * kProbScale;
-      const __half2 h00 = __floats2half2_rn(x00, x01);
-      const __half2 h10 = __floats2half2_rn(x10, x11);
-      *reinterpret_cast<__half2*>(sP + r0 * kCandPStride + cbase) = h00;
-      *reinterpret_cast<__half2*>(sP + (r0 + 8) * kCandPStride + cbase) = h10;
+      const Pair2 h00 = Traits::Pack(x00, x01);
+      const Pair2 h10 = Traits::Pack(x10, x11);
+      *reinterpret_cast<Pair2*>(sP + r0 * kCandPStride + cbase) = h00;
+      *reinterpret_cast<Pair2*>(sP + (r0 + 8) * kCandPStride + cbase) = h10;
       if constexpr (kSplitK) {
-        const float2 f00 = __half22float2(h00);
-        const float2 f10 = __half22float2(h10);
-        *reinterpret_cast<__half2*>(sPResidual + r0 * kCandPStride + cbase) =
-            __floats2half2_rn(x00 - f00.x, x01 - f00.y);
-        *reinterpret_cast<__half2*>(sPResidual + (r0 + 8) * kCandPStride + cbase) =
-            __floats2half2_rn(x10 - f10.x, x11 - f10.y);
+        const float2 f00 = Traits::Unpack(h00);
+        const float2 f10 = Traits::Unpack(h10);
+        *reinterpret_cast<Pair2*>(sPResidual + r0 * kCandPStride + cbase) =
+            Traits::Pack(x00 - f00.x, x01 - f00.y);
+        *reinterpret_cast<Pair2*>(sPResidual + (r0 + 8) * kCandPStride + cbase) =
+            Traits::Pack(x10 - f10.x, x11 - f10.y);
       }
 
       CpAsyncWait<0>();
@@ -682,8 +711,8 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
       for (int k = 0; k < 16; ++k) {
         uint32_t b[4];
         LdmatrixX4(b, sK + (warp * 16 + (lane & 7) + (lane >> 4) * 8) * kRowStride + k * 16 + ((lane >> 3) & 1) * 8);
-        MmaFp16(acc_s[0], qf[k], b[0], b[1]);
-        MmaFp16(acc_s[1], qf[k], b[2], b[3]);
+        Traits::Mma(acc_s[0], qf[k], b[0], b[1]);
+        Traits::Mma(acc_s[1], qf[k], b[2], b[3]);
       }
 
       const int cbase = warp * 16 + 2 * t;
@@ -740,27 +769,27 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
       const float x11 = p11 * kProbScale;
       const float x12 = p12 * kProbScale;
       const float x13 = p13 * kProbScale;
-      const __half2 h00 = __floats2half2_rn(x00, x01);
-      const __half2 h01 = __floats2half2_rn(x02, x03);
-      const __half2 h10 = __floats2half2_rn(x10, x11);
-      const __half2 h11 = __floats2half2_rn(x12, x13);
-      *reinterpret_cast<__half2*>(sP + r0 * kCandPStride + cbase) = h00;
-      *reinterpret_cast<__half2*>(sP + r0 * kCandPStride + cbase + 8) = h01;
-      *reinterpret_cast<__half2*>(sP + (r0 + 8) * kCandPStride + cbase) = h10;
-      *reinterpret_cast<__half2*>(sP + (r0 + 8) * kCandPStride + cbase + 8) = h11;
+      const Pair2 h00 = Traits::Pack(x00, x01);
+      const Pair2 h01 = Traits::Pack(x02, x03);
+      const Pair2 h10 = Traits::Pack(x10, x11);
+      const Pair2 h11 = Traits::Pack(x12, x13);
+      *reinterpret_cast<Pair2*>(sP + r0 * kCandPStride + cbase) = h00;
+      *reinterpret_cast<Pair2*>(sP + r0 * kCandPStride + cbase + 8) = h01;
+      *reinterpret_cast<Pair2*>(sP + (r0 + 8) * kCandPStride + cbase) = h10;
+      *reinterpret_cast<Pair2*>(sP + (r0 + 8) * kCandPStride + cbase + 8) = h11;
       if constexpr (kSplitK) {
-        const float2 f00 = __half22float2(h00);
-        const float2 f01 = __half22float2(h01);
-        const float2 f10 = __half22float2(h10);
-        const float2 f11 = __half22float2(h11);
-        *reinterpret_cast<__half2*>(sPResidual + r0 * kCandPStride + cbase) =
-            __floats2half2_rn(x00 - f00.x, x01 - f00.y);
-        *reinterpret_cast<__half2*>(sPResidual + r0 * kCandPStride + cbase + 8) =
-            __floats2half2_rn(x02 - f01.x, x03 - f01.y);
-        *reinterpret_cast<__half2*>(sPResidual + (r0 + 8) * kCandPStride + cbase) =
-            __floats2half2_rn(x10 - f10.x, x11 - f10.y);
-        *reinterpret_cast<__half2*>(sPResidual + (r0 + 8) * kCandPStride + cbase + 8) =
-            __floats2half2_rn(x12 - f11.x, x13 - f11.y);
+        const float2 f00 = Traits::Unpack(h00);
+        const float2 f01 = Traits::Unpack(h01);
+        const float2 f10 = Traits::Unpack(h10);
+        const float2 f11 = Traits::Unpack(h11);
+        *reinterpret_cast<Pair2*>(sPResidual + r0 * kCandPStride + cbase) =
+            Traits::Pack(x00 - f00.x, x01 - f00.y);
+        *reinterpret_cast<Pair2*>(sPResidual + r0 * kCandPStride + cbase + 8) =
+            Traits::Pack(x02 - f01.x, x03 - f01.y);
+        *reinterpret_cast<Pair2*>(sPResidual + (r0 + 8) * kCandPStride + cbase) =
+            Traits::Pack(x10 - f10.x, x11 - f10.y);
+        *reinterpret_cast<Pair2*>(sPResidual + (r0 + 8) * kCandPStride + cbase + 8) =
+            Traits::Pack(x12 - f11.x, x13 - f11.y);
       }
 
       CpAsyncWait<0>();
@@ -794,11 +823,11 @@ __global__ void __launch_bounds__(kThreads, 2) DynamicSparseAttentionFp16TcKerne
         uint32_t b[4];
         LdmatrixX4Trans(b, sV + (kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * kRowStride + warp * 64 + pair * 16 +
                                (lane >> 4) * 8);
-        MmaFp16(acc_o[pair * 2], a, b[0], b[1]);
-        MmaFp16(acc_o[pair * 2 + 1], a, b[2], b[3]);
+        Traits::Mma(acc_o[pair * 2], a, b[0], b[1]);
+        Traits::Mma(acc_o[pair * 2 + 1], a, b[2], b[3]);
         if constexpr (kSplitK) {
-          MmaFp16(acc_o[pair * 2], a_residual, b[0], b[1]);
-          MmaFp16(acc_o[pair * 2 + 1], a_residual, b[2], b[3]);
+          Traits::Mma(acc_o[pair * 2], a_residual, b[0], b[1]);
+          Traits::Mma(acc_o[pair * 2 + 1], a_residual, b[2], b[3]);
         }
       }
     }

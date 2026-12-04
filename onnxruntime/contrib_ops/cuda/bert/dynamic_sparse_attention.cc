@@ -49,6 +49,7 @@ namespace {
 
 // Enables synchronous device metadata checks for diagnosing malformed standalone inputs.
 constexpr const char* kStrictValidation = "ORT_DYNAMIC_SPARSE_ATTENTION_STRICT_VALIDATION";
+constexpr const char* kDecodeBf16Tc = "ORT_DSA_DECODE_BF16_TC";
 
 DynamicSparseAttentionMode ParseAttentionMode(const std::string& value) {
   ORT_ENFORCE(value == "selected_only" || value == "local_plus_selected",
@@ -117,6 +118,8 @@ DynamicSparseAttention<T>::DynamicSparseAttention(const OpKernelInfo& info)
   decode_int8_tc_tiles_per_split_ =
       ReadCudaSessionOption(info, kOrtSessionOptionsCudaDsaDecodeInt8TcTilesPerSplit,
                             "ORT_DSA_DECODE_INT8_TC_TILES_PER_SPLIT", 0, 0, std::numeric_limits<int>::max());
+  // Kill switch for the BF16-cache tensor-core decode, which also requires the decode tensor-core switch above.
+  decode_bf16_tc_ = ParseEnvironmentVariableWithDefault<bool>(kDecodeBf16Tc, true);
   strict_validation_ = ParseEnvironmentVariableWithDefault<bool>(kStrictValidation, false);
   attention_mode_ = ParseAttentionMode(
       info.GetAttrOrDefault<std::string>("attention_mode", "selected_only"));
@@ -234,6 +237,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   data.prefill_kernel = prefill_kernel_;
   data.prefill_int8_tc = prefill_int8_tc_;
   data.decode_int8_tc = decode_int8_tc_;
+  data.decode_bf16_tc = decode_bf16_tc_;
   data.decode_int8_tc_tiles_per_split = decode_int8_tc_tiles_per_split_;
   data.query = reinterpret_cast<const CudaT*>(query->DataRaw());
   data.key = key == nullptr ? nullptr : reinterpret_cast<const CudaT*>(key->DataRaw());

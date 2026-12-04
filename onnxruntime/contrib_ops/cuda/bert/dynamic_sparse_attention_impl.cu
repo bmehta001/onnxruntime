@@ -2336,9 +2336,13 @@ Status LaunchDynamicSparseAttention(
   }
   bool use_fp16_tc_decode = false;
   bool use_fp16_tc_decode_tile32 = false;
+  bool use_bf16_tc_decode = false;
   int fp16_tc_decode_resident_ctas = 0;
   if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-    if (use_grouped_decode && data.fp16_cache && data.decode_int8_tc) {
+    // A native BF16 cache runs the FP16-cache tensor-core decode pipeline with BF16 MMAs instead of the CUDA-core
+    // grouped decode kernel.
+    const bool bf16_cache_tc = data.decode_bf16_tc && !data.fp16_cache && !data.quantized_cache;
+    if (use_grouped_decode && (data.fp16_cache || bf16_cache_tc) && data.decode_int8_tc) {
       const int cc_major = device_prop.major;
       const int optin_shared = static_cast<int>(device_prop.sharedMemPerBlockOptin);
       const int sm_shared = static_cast<int>(device_prop.sharedMemPerMultiprocessor);
@@ -2357,18 +2361,22 @@ Status LaunchDynamicSparseAttention(
           IsAligned(query_for_attn, 16) && IsAligned(data.present_key, 16) && IsAligned(data.present_value, 16) &&
           IsAligned(data.attention_workspace, 16) &&
           static_cast<size_t>(optin_shared) >= req_fp16_decode_shared;
+      const void* tc_kernel =
+          data.fp16_cache
+              ? (use_fp16_tc_decode_tile32
+                     ? reinterpret_cast<const void*>(dsa_prefill::DynamicSparseAttentionFp16TcKernel<true, 32>)
+                     : reinterpret_cast<const void*>(dsa_prefill::DynamicSparseAttentionFp16TcKernel<true, 64>))
+              : (use_fp16_tc_decode_tile32
+                     ? reinterpret_cast<const void*>(
+                           dsa_prefill::DynamicSparseAttentionFp16TcKernel<true, 32, __nv_bfloat16>)
+                     : reinterpret_cast<const void*>(
+                           dsa_prefill::DynamicSparseAttentionFp16TcKernel<true, 64, __nv_bfloat16>));
       if (use_fp16_tc_decode) {
         cudaFuncAttributes attributes{};
-        const auto tc_kernel = use_fp16_tc_decode_tile32
-                                   ? dsa_prefill::DynamicSparseAttentionFp16TcKernel<true, 32>
-                                   : dsa_prefill::DynamicSparseAttentionFp16TcKernel<true, 64>;
         CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, tc_kernel));
         use_fp16_tc_decode = attributes.ptxVersion >= 80;
       }
       if (use_fp16_tc_decode) {
-        const auto tc_kernel = use_fp16_tc_decode_tile32
-                                   ? dsa_prefill::DynamicSparseAttentionFp16TcKernel<true, 32>
-                                   : dsa_prefill::DynamicSparseAttentionFp16TcKernel<true, 64>;
         CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(
             tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(req_fp16_decode_shared)));
@@ -2376,6 +2384,7 @@ Status LaunchDynamicSparseAttention(
         CUDA_RETURN_IF_ERROR(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
             &blocks_per_multiprocessor, tc_kernel, dsa_prefill::kThreads, req_fp16_decode_shared));
         fp16_tc_decode_resident_ctas = device_prop.multiProcessorCount * blocks_per_multiprocessor;
+        use_bf16_tc_decode = !data.fp16_cache;
       }
     }
   }
@@ -2435,22 +2444,28 @@ Status LaunchDynamicSparseAttention(
       if constexpr (std::is_same_v<T, __nv_bfloat16>) {
         const dim3 grid(static_cast<unsigned>(parameters.batch_size * parameters.sequence_length),
                         static_cast<unsigned>(parameters.kv_num_heads), static_cast<unsigned>(split_count));
-        if (use_fp16_tc_decode_tile32) {
-          dsa_prefill::DynamicSparseAttentionFp16TcKernel<true, 32>
-              <<<grid, dsa_prefill::kThreads, dsa_prefill::kFp16TcTile32SplitKSharedBytes, stream>>>(
-                  query_for_attn, reinterpret_cast<const __half*>(data.present_key),
-                  reinterpret_cast<const __half*>(data.present_value), data.selected_indices, data.selected_counts,
+        const auto launch = [&](auto cache_tag, auto tile_tag) {
+          using CacheT = decltype(cache_tag);
+          constexpr int kCandTile = decltype(tile_tag)::value;
+          dsa_prefill::DynamicSparseAttentionFp16TcKernel<true, kCandTile, CacheT>
+              <<<grid, dsa_prefill::kThreads, dsa_prefill::Fp16TcSharedBytes(kCandTile, true), stream>>>(
+                  query_for_attn, reinterpret_cast<const CacheT*>(data.present_key),
+                  reinterpret_cast<const CacheT*>(data.present_value), data.selected_indices, data.selected_counts,
                   data.seqlens_k, nullptr, partial_max, partial_sum, partial_output, split_count,
                   parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity,
                   parameters.max_selected, parameters.scale);
+        };
+        const auto launch_tile = [&](auto cache_tag) {
+          if (use_fp16_tc_decode_tile32) {
+            launch(cache_tag, std::integral_constant<int, 32>{});
+          } else {
+            launch(cache_tag, std::integral_constant<int, 64>{});
+          }
+        };
+        if (use_bf16_tc_decode) {
+          launch_tile(__nv_bfloat16{});
         } else {
-          dsa_prefill::DynamicSparseAttentionFp16TcKernel<true, 64>
-              <<<grid, dsa_prefill::kThreads, dsa_prefill::kFp16TcTile64SplitKSharedBytes, stream>>>(
-                  query_for_attn, reinterpret_cast<const __half*>(data.present_key),
-                  reinterpret_cast<const __half*>(data.present_value), data.selected_indices, data.selected_counts,
-                  data.seqlens_k, nullptr, partial_max, partial_sum, partial_output, split_count,
-                  parameters.sequence_length, parameters.num_heads, parameters.kv_num_heads, parameters.cache_capacity,
-                  parameters.max_selected, parameters.scale);
+          launch_tile(__half{});
         }
       }
     } else if (data.quantized_cache) {
