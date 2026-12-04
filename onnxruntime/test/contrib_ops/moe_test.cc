@@ -2952,6 +2952,135 @@ TEST(MoETest, QMoETest_Int2CudaPackedDecodeMultiRowExpertParity) {
   }
 }
 
+// RC7-shaped INT2 decode routing (512 experts, k=10): the packed INT GEMV path with the single-launch fused route
+// kernel must match the separate softmax/top-k + expert-map kernels bit for bit.
+static std::vector<float> RunQMoEPackedIntGemvFusedRouteCase(int64_t num_rows, bool use_bf16, bool fused_route) {
+  constexpr int64_t num_experts = 512;
+  constexpr int64_t k = 10;
+  constexpr int64_t hidden_size = 512;
+  constexpr int64_t inter_size = 512;
+  constexpr int64_t block_size = 64;
+  constexpr int64_t bits = 2;
+  constexpr int64_t pack_size = 8 / bits;
+  constexpr int64_t fc1_rows = 2 * inter_size;
+
+  uint32_t rng_state = 2024u;
+  auto next_rand = [&rng_state]() {
+    rng_state = rng_state * 1103515245u + 12345u;
+    return rng_state >> 8;
+  };
+
+  std::vector<float> input(static_cast<size_t>(num_rows * hidden_size));
+  for (float& value : input) {
+    value = static_cast<float>(next_rand() % 17) * 0.05f - 0.4f;
+  }
+  std::vector<float> router_probs(static_cast<size_t>(num_rows * num_experts));
+  for (float& value : router_probs) {
+    value = static_cast<float>(next_rand() % 4096) * (1.0f / 512.0f) - 4.0f;
+  }
+
+  // Every code is the zero point (2) except one shifted-identity column per row (3), so each expert contributes a
+  // distinct permutation of the input and a routing/permutation mismatch changes the output.
+  auto fill_weights = [](std::vector<uint8_t>& weights, int64_t rows, int64_t columns) {
+    constexpr uint8_t zero_codes = 0xAA;
+    std::fill(weights.begin(), weights.end(), zero_codes);
+    const int64_t expert_bytes = rows * columns / pack_size;
+    for (int64_t e = 0; e < num_experts; ++e) {
+      for (int64_t row = 0; row < rows; ++row) {
+        const int64_t column = (row + e * 7) % columns;
+        const int64_t byte_index = e * expert_bytes + row * (columns / pack_size) + column / pack_size;
+        weights[static_cast<size_t>(byte_index)] |= static_cast<uint8_t>(1u << ((column % pack_size) * bits));
+      }
+    }
+  };
+  std::vector<uint8_t> fc1_weights(static_cast<size_t>(num_experts * fc1_rows * hidden_size / pack_size));
+  std::vector<uint8_t> fc2_weights(static_cast<size_t>(num_experts * hidden_size * inter_size / pack_size));
+  fill_weights(fc1_weights, fc1_rows, hidden_size);
+  fill_weights(fc2_weights, hidden_size, inter_size);
+  const std::vector<float> fc1_scales(static_cast<size_t>(num_experts * fc1_rows * (hidden_size / block_size)), 1.0f);
+  const std::vector<float> fc2_scales(static_cast<size_t>(num_experts * hidden_size * (inter_size / block_size)), 1.0f);
+  const std::vector<float> placeholder(static_cast<size_t>(num_rows * hidden_size), 0.0f);
+
+  OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("k", k);
+  tester.AddAttribute<std::string>("activation_type", "swiglu");
+  tester.AddAttribute<int64_t>("swiglu_fusion", 1);
+  tester.AddAttribute<int64_t>("normalize_routing_weights", 1);
+  tester.AddAttribute<int64_t>("expert_weight_bits", bits);
+  tester.AddAttribute<int64_t>("weights_prepacked", 0);
+  tester.AddAttribute<int64_t>("block_size", block_size);
+
+  auto add_float_input = [&](const char* name, std::vector<int64_t> shape, const std::vector<float>& values,
+                             bool is_initializer) {
+    if (use_bf16) {
+      tester.AddInput<BFloat16>(name, shape, ToBFloat16(values), is_initializer);
+    } else {
+      tester.AddInput<MLFloat16>(name, shape, ToFloat16(values), is_initializer);
+    }
+  };
+  auto add_optional_float_input = [&]() {
+    if (use_bf16) {
+      tester.AddOptionalInputEdge<BFloat16>();
+    } else {
+      tester.AddOptionalInputEdge<MLFloat16>();
+    }
+  };
+  add_float_input("input", {num_rows, hidden_size}, input, false);
+  add_float_input("router_probs", {num_rows, num_experts}, router_probs, false);
+  tester.AddInput<uint8_t>("fc1_experts_weights", {num_experts, fc1_rows, hidden_size / pack_size}, fc1_weights,
+                           /*is_initializer=*/true);
+  add_float_input("fc1_scales", {num_experts, fc1_rows, hidden_size / block_size}, fc1_scales, true);
+  add_optional_float_input();
+  tester.AddInput<uint8_t>("fc2_experts_weights", {num_experts, hidden_size, inter_size / pack_size}, fc2_weights,
+                           /*is_initializer=*/true);
+  add_float_input("fc2_scales", {num_experts, hidden_size, inter_size / block_size}, fc2_scales, true);
+  add_optional_float_input();
+  tester.AddOptionalInputEdge<uint8_t>();
+  add_optional_float_input();
+  add_optional_float_input();
+  if (use_bf16) {
+    tester.AddOutput<BFloat16>("output", {num_rows, hidden_size}, ToBFloat16(placeholder));
+  } else {
+    tester.AddOutput<MLFloat16>("output", {num_rows, hidden_size}, ToFloat16(placeholder));
+  }
+  tester.SetOutputTolerance(1e6f);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  SessionOptions session_options;
+  EXPECT_TRUE(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1").IsOK());
+  // A one-byte dense-dequant scratch cap makes a silent fallback off the packed INT GEMV path fail loudly.
+  EXPECT_TRUE(
+      session_options.config_options.AddConfigEntry("ep.cuda.qmoe_int_dequant_max_scratch_bytes", "1").IsOK());
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_QMOE_INT_GEMV_FUSED_ROUTE", fused_route ? "1" : "0"}}};
+
+  tester.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+
+  const auto fetches = tester.GetFetches();
+  const Tensor& out = fetches[0].Get<Tensor>();
+  std::vector<float> result(static_cast<size_t>(out.Shape().Size()));
+  for (size_t i = 0; i < result.size(); ++i) {
+    result[i] = use_bf16 ? out.Data<BFloat16>()[i].ToFloat() : out.Data<MLFloat16>()[i].ToFloat();
+  }
+  return result;
+}
+
+TEST(MoETest, QMoETest_Int2CudaPackedDecodeFusedRouteParity) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "CUDA device with compute capability 8.0 or newer is required.";
+  }
+  for (const auto& [num_rows, use_bf16] : {std::pair<int64_t, bool>{8, true}, std::pair<int64_t, bool>{3, false}}) {
+    SCOPED_TRACE(::testing::Message() << "num_rows=" << num_rows << " bf16=" << use_bf16);
+    const std::vector<float> fused = RunQMoEPackedIntGemvFusedRouteCase(num_rows, use_bf16, /*fused_route=*/true);
+    const std::vector<float> separate = RunQMoEPackedIntGemvFusedRouteCase(num_rows, use_bf16, /*fused_route=*/false);
+    ASSERT_EQ(fused.size(), separate.size());
+    for (size_t i = 0; i < fused.size(); ++i) {
+      ASSERT_EQ(fused[i], separate[i]) << "mismatch at index " << i;
+    }
+  }
+}
+
 #ifdef USE_CUDA
 static std::string BuildQMoEInt2DynamicRowsModel() {
   constexpr int64_t num_experts = 1;

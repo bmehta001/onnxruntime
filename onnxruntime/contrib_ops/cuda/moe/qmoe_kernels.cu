@@ -1064,15 +1064,28 @@ __global__ void SoftmaxTopKWarpMergeKernel(const T* logits, float* topk_scales, 
   }
 }
 
+// The fused route kernels are plain SIMT code whose only SM90 feature (griddepcontrol) is compiled out below SM90,
+// so SM80+ devices can run them without PDL. ORT_QMOE_FUSED_ROUTE_PRE_SM90=0 restores the SM90-only gate.
+static bool FusedRoutePreSm90Enabled() {
+  static const bool enabled =
+      onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_FUSED_ROUTE_PRE_SM90", 1) != 0;
+  return enabled;
+}
+
+struct FusedRouteKernelSupport {
+  bool available = false;
+  bool pdl = false;
+};
+
 template <typename KernelPtr>
-bool IsFusedRouteKernelSm90Available(KernelPtr kernel) {
+FusedRouteKernelSupport GetFusedRouteKernelSupport(KernelPtr kernel) {
   static thread_local int cached_device = -1;
   static thread_local KernelPtr cached_kernel = nullptr;
-  static thread_local bool available = false;
+  static thread_local FusedRouteKernelSupport support{};
   int device = -1;
   if (cudaGetDevice(&device) != cudaSuccess) {
     (void)cudaGetLastError();
-    return false;
+    return {};
   }
   if (device != cached_device || kernel != cached_kernel) {
     int driver_version = 0;
@@ -1082,14 +1095,18 @@ bool IsFusedRouteKernelSm90Available(KernelPtr kernel) {
         cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
         cudaFuncGetAttributes(&attributes, kernel) != cudaSuccess) {
       (void)cudaGetLastError();
-      return false;
+      return {};
     }
-    available = driver_version >= 12000 && sm_major >= 9 &&
-                attributes.ptxVersion >= 90 && attributes.binaryVersion >= 90;
+    const bool sm90 = driver_version >= 12000 && sm_major >= 9 &&
+                      attributes.ptxVersion >= 90 && attributes.binaryVersion >= 90;
+    const bool pre_sm90 = FusedRoutePreSm90Enabled() && sm_major >= 8 &&
+                          attributes.ptxVersion >= 80 && attributes.binaryVersion >= 80;
+    support.available = sm90 || pre_sm90;
+    support.pdl = sm90;
     cached_device = device;
     cached_kernel = kernel;
   }
-  return available;
+  return support;
 }
 
 bool CanUseFusedRouteMaps(int64_t num_rows, int64_t num_experts, int64_t k) {
@@ -1112,10 +1129,11 @@ bool LaunchFusedRouteKernel(KernelPtr kernel, int threads, const T* logits, floa
                             int* permuted_row_to_unpermuted_row, int* unpermuted_row_to_permuted_row,
                             int* permuted_expert, int64_t* expert_first_token_offset, int num_rows, int k,
                             bool normalize_scales, bool pdl, cudaStream_t stream) {
-  if (!IsFusedRouteKernelSm90Available(kernel)) {
+  const FusedRouteKernelSupport support = GetFusedRouteKernelSupport(kernel);
+  if (!support.available) {
     return false;
   }
-  if (pdl) {
+  if (pdl && support.pdl) {
     cudaLaunchConfig_t config{};
     config.gridDim = dim3(1);
     config.blockDim = dim3(threads);
