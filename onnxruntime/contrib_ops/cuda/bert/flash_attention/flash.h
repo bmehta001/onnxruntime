@@ -134,6 +134,9 @@ struct Flash_fwd_params : public Qkv_params {
   bool smooth_softmax = false;
 
   int num_splits = 0;  // For split-KV version
+  // Split-KV with a local window: partition only the tiles inside each row block's window across
+  // splits, instead of the whole [0, seqlen_k) range, so long contexts do not leave most splits idle.
+  bool split_kv_window_partition = false;
 
   void* __restrict__ alibi_slopes_ptr = nullptr;
   index_t alibi_slopes_batch_stride = 0;

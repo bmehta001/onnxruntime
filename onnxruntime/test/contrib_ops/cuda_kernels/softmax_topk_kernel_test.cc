@@ -339,7 +339,7 @@ void RunFusedRouteMapsParityAndFallbackTest(bool normalize_scales, int num_rows 
   CUDA_CALL_THROW(cudaStreamDestroy(stream));
 
   if (!launched) {
-    GTEST_SKIP() << "SM90 fused route maps kernel is not available on this device/build.";
+    GTEST_SKIP() << "Fused route maps kernel is not available on this device/build (requires SM80+).";
   }
 
   std::vector<float> ref_scales(num_pairs);

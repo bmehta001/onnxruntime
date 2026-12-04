@@ -186,6 +186,8 @@ PagedAttention<T, TCACHE>::PagedAttention(const OpKernelInfo& info)
       skip_sanitizer_cfg == "1" ||
       (skip_sanitizer_cfg.empty() &&
        ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_ATTENTION_SKIP_SANITIZER", 0) != 0);
+  flash_multi_row_split_kv_mode_ =
+      ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_ATTENTION_FLASH_MULTI_ROW_SPLIT_KV", 1);
 }
 
 template <typename T, typename TCACHE>
@@ -905,14 +907,37 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
       max_query_len == 1 &&
       !parameters.use_smooth_softmax &&
       parameters.local_window_size <= 0;
-  if (use_flash_split_kv) {
+  // A single sequence lays its packed query rows out densely, as the split-combine kernel requires
+  // (see mha_varlen_fwd). A few query rows produce a single row block per head, which underfills the
+  // GPU for a long context just like one-token decode does. max_query_len == token_count keeps the
+  // split workspace sized for every row the kernel can touch.
+  const bool use_flash_multi_row_split_kv =
+      flash_multi_row_split_kv_mode_ != 0 &&
+      use_flash_attention &&
+      !kIsQuantizedCache &&
+      parameters.batch_size == 1 &&
+      max_query_len > 1 &&
+      max_query_len == parameters.token_count &&
+      !parameters.use_smooth_softmax;
+  if (use_flash_split_kv || use_flash_multi_row_split_kv) {
+    // With a local window only the window's tiles are live, and the kernel splits just those.
+    const bool windowed = parameters.local_window_size > 0;
+    const int split_kv_len =
+        windowed ? static_cast<int>(std::min<int64_t>(
+                       max_kv_len, static_cast<int64_t>(parameters.local_window_size) + max_query_len))
+                 : max_kv_len;
+    const int split_kv_lower_bound =
+        windowed ? std::min(max_kv_len_lower_bound, parameters.local_window_size) : max_kv_len_lower_bound;
     // The combine kernel costs more than it saves for short decode contexts, even when a high
     // query-head count makes the occupancy heuristic select two splits. The upper bound sizes the
     // workspaces, while the replay-wide lower bound proves splitting is worthwhile on every replay.
-    if (max_kv_len_lower_bound > kFlashSplitKvMinSequenceLength) {
+    const bool split_kv_worthwhile =
+        split_kv_lower_bound > kFlashSplitKvMinSequenceLength ||
+        (use_flash_multi_row_split_kv && flash_multi_row_split_kv_mode_ == 2);
+    if (split_kv_worthwhile) {
       const auto [num_splits, softmax_lse_accum_bytes, out_accum_bytes] =
           onnxruntime::flash::get_num_splits_and_buffer_sizes(
-              parameters.batch_size, 1, max_kv_len, parameters.num_heads,
+              parameters.batch_size, max_query_len, split_kv_len, parameters.num_heads,
               parameters.head_size, device_prop.multiProcessorCount);
       flash_num_splits = static_cast<int>(num_splits);
       flash_softmax_lse_accum_buffer =

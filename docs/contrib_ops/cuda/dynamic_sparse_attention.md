@@ -94,6 +94,13 @@ resident. The row sum is kept per lane and reduced at the end, so the rescaling 
 maximum depends on the running maximum only. With `ORT_DSA_DECODE_INT8_TC=0` the decode uses the CUDA-core grouped
 kernel and with `ORT_DSA_PREFILL_KERNEL=0` the generic prefill kernels.
 
+A native BF16 main cache (BF16 queries, `present_key`/`present_value` in BF16) takes the same tensor-core decode as
+`DynamicSparseAttentionFp16TcKernel<true, kCandTile, __nv_bfloat16>` under the same conditions: BF16 `mma` with FP32
+accumulation, and the probability tile split into a BF16 high part plus a BF16 residual (about 16 significant bits;
+not bit-exact against the CUDA-core kernel, within the BF16 output tolerance). `ORT_DSA_DECODE_BF16_TC=0` (default `1`,
+read when the kernel is created) keeps the CUDA-core grouped decode for the BF16 cache only; `ORT_DSA_DECODE_INT8_TC=0`
+disables it as well. The BF16-cache prefill already uses the tensor-core `DynamicSparseAttentionPrefillKernel`.
+
 The decode time is not flat in the tiles per split: with too few splits the CTAs are long and SMs stay idle, with too
 many the grid spills into a second, partly filled wave. On an H200, 8 rows and 2048 candidates (16 pairs of row and KV
 head with 32 tiles each), kernel plus merge,

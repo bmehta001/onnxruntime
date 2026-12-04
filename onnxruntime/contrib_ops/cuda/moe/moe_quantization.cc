@@ -471,6 +471,11 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
                       (fc1_expert_weight_bits_ == 2 || fc2_expert_weight_bits_ == 2) &&
                       fc1_expert_weight_bits_ <= 4 && fc2_expert_weight_bits_ <= 4 &&
                       onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_DISABLE_MOE_GEMV", 0) != 1;
+  // Packed INT GEMV decode routing in one fused launch; bit-identical to LaunchSoftmaxTopK +
+  // fusedBuildExpertMapsSortFirstToken. ORT_QMOE_INT_GEMV_FUSED_ROUTE=0 restores the two-launch path.
+  enable_int_gemv_fused_route_ =
+      enable_int2_gemv_ &&
+      onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_INT_GEMV_FUSED_ROUTE", 1) != 0;
   if (quant_type_ == "nvfp4") {
     constexpr int64_t kNvfp4BlockSize = 16;
     ORT_ENFORCE(block_size_ == -1 || block_size_ == kNvfp4BlockSize,
@@ -3008,20 +3013,42 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     int* p_exp = p_exp_buf.get();
     int64_t* p_efto = p_efto_buf.get();
 
-    const auto fused_routing = route_tile(0, num_rows);
-    ORT_ENFORCE(fused_routing.router_logits == nullptr,
-                "QMoE packed INT GEMV requires materialized routing outputs.");
+    bool fused_route_launched = false;
+    if (enable_int_gemv_fused_route_ && !row_tile_plan.IsTiled() && (is_fp16 || is_bf16)) {
+      const bool pdl = onnxruntime::llm::common::getEnvEnablePDL();
+      if (is_fp16) {
+        fused_route_launched = LaunchFusedRouteMaps(
+            static_cast<const half*>(router_probs->DataRaw()), expert_scales, expert_indices, p_r2u,
+            unpermuted_row_to_permuted_row, p_exp, p_efto, static_cast<int>(num_rows), num_experts,
+            static_cast<int>(k_), normalize_routing_weights_, pdl, stream);
+      } else {
+        fused_route_launched = LaunchFusedRouteMaps(
+            static_cast<const __nv_bfloat16*>(router_probs->DataRaw()), expert_scales, expert_indices, p_r2u,
+            unpermuted_row_to_permuted_row, p_exp, p_efto, static_cast<int>(num_rows), num_experts,
+            static_cast<int>(k_), normalize_routing_weights_, pdl, stream);
+      }
+    }
+    if (enable_kernel_debug_info_) {
+      LOGS_DEFAULT(INFO) << "QMoE packed INT GEMV routing: " << (fused_route_launched ? "fused" : "separate");
+    }
+    if (!fused_route_launched) {
+      const auto fused_routing = route_tile(0, num_rows);
+      ORT_ENFORCE(fused_routing.router_logits == nullptr,
+                  "QMoE packed INT GEMV requires materialized routing outputs.");
+    }
 #if !defined(BUILD_CUDA_EP_AS_PLUGIN) && !defined(ORT_MINIMAL_BUILD)
     if (routing_snapshot_) {
       ORT_RETURN_IF_ERROR(routing_snapshot_->Capture(
           expert_indices, SafeInt<size_t>(num_rows) * SafeInt<size_t>(k_), stream));
     }
 #endif
-    const bool expert_maps_built = ck::fusedBuildExpertMapsSortFirstToken(
-        expert_indices, p_r2u, unpermuted_row_to_permuted_row, p_exp, p_efto,
-        num_rows, num_experts, static_cast<int>(k_), 0, num_experts, stream);
-    ORT_ENFORCE(expert_maps_built,
-                "QMoE packed INT GEMV failed to build fused expert maps for a supported routing configuration.");
+    if (!fused_route_launched) {
+      const bool expert_maps_built = ck::fusedBuildExpertMapsSortFirstToken(
+          expert_indices, p_r2u, unpermuted_row_to_permuted_row, p_exp, p_efto,
+          num_rows, num_experts, static_cast<int>(k_), 0, num_experts, stream);
+      ORT_ENFORCE(expert_maps_built,
+                  "QMoE packed INT GEMV failed to build fused expert maps for a supported routing configuration.");
+    }
 
     ck::ActivationParams act_params(activation_type_);
     act_params.alpha = activation_alpha_;

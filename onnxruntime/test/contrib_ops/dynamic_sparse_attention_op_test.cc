@@ -1524,6 +1524,72 @@ TEST(DynamicSparseAttentionTest, Fp16CacheTensorCoreSparseValidCandidates_CUDA) 
   }
 }
 
+// The native BF16-cache decode runs the tensor-core split-K kernel (ORT_DSA_DECODE_BF16_TC=1, default) or the scalar
+// grouped kernel (=0, or dsa_decode_int8_tc=0) over GQA groups 4, 12 and 16, candidate counts around the tile sizes
+// and invalid selected indices.
+TEST(DynamicSparseAttentionTest, Bf16CacheDecodeTensorCoreKernel_CUDA) {
+  if (!DefaultCudaExecutionProvider()) GTEST_SKIP() << "CUDA EP not available.";
+  if (!CudaHasBF16Support()) GTEST_SKIP() << "CUDA device does not support BFloat16.";
+  struct Config {
+    const char* decode_tc;
+    const char* tiles_per_split;
+  };
+  const Config configs[] = {{"1", "0"}, {"1", "1"}, {"1", "3"}, {"0", "0"}};
+  for (int sequence_length : {1, 3, 8}) {
+    for (int num_heads : {8, 24, 32}) {
+      for (int selected_count : {1, 33, 65, 509}) {
+        for (bool invalid_entries : {false, true}) {
+          SCOPED_TRACE("sequence_length=" + std::to_string(sequence_length) +
+                       ", num_heads=" + std::to_string(num_heads) +
+                       ", selected_count=" + std::to_string(selected_count) +
+                       ", invalid_entries=" + std::to_string(invalid_entries));
+          const auto c = MakeSelectedOnlyPrefillCase(false, num_heads, selected_count, invalid_entries, sequence_length);
+          for (const char* bf16_tc_env : {"1", "0"}) {
+            ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_DSA_DECODE_BF16_TC", bf16_tc_env}}};
+            for (const auto& config : configs) {
+              if (std::string(bf16_tc_env) == "0" && std::string(config.tiles_per_split) != "0") continue;
+              SCOPED_TRACE(std::string("ORT_DSA_DECODE_BF16_TC=") + bf16_tc_env +
+                           ", dsa_decode_int8_tc=" + config.decode_tc +
+                           ", dsa_decode_int8_tc_tiles_per_split=" + config.tiles_per_split);
+              RunDynamicSparseAttentionCase<BFloat16>(
+                  c, DefaultCudaExecutionProvider(), OpTester::ExpectResult::kExpectSuccess, "",
+                  DecodeKernelConfigs(config.decode_tc, config.tiles_per_split));
+            }
+          }
+          if (::testing::Test::HasFailure()) return;
+        }
+      }
+    }
+  }
+}
+
+// Same sparse-valid-candidate accumulator check as the FP16-cache variant, for the BF16-cache tensor-core decode.
+TEST(DynamicSparseAttentionTest, Bf16CacheTensorCoreSparseValidCandidates_CUDA) {
+  if (!DefaultCudaExecutionProvider()) GTEST_SKIP() << "CUDA EP not available.";
+  if (!CudaHasBF16Support()) GTEST_SKIP() << "CUDA device does not support BFloat16.";
+  constexpr int kSelectedCount = 200;
+  for (int sequence_length : {1, 8}) {
+    for (int num_heads : {8, 24}) {
+      SCOPED_TRACE("sequence_length=" + std::to_string(sequence_length) + ", num_heads=" + std::to_string(num_heads));
+      auto c = MakeSelectedOnlyPrefillCase(false, num_heads, kSelectedCount, false, sequence_length);
+      std::fill(c.query.begin(), c.query.end(), 0.0f);
+      std::fill(c.value.begin(), c.value.end(), 1.0f);
+      std::fill(c.past_value.begin(), c.past_value.end(), 1.0f);
+      std::fill(c.expected_present_value.begin(), c.expected_present_value.end(), 1.0f);
+      for (int row = 0; row < c.batch_size * c.sequence_length; ++row) {
+        for (int i = 0; i < kSelectedCount; ++i) {
+          if (i % 32 != 0) c.selected_indices[row * c.max_selected + i] = -1;
+        }
+      }
+      ComputeSelectedOnlyPrefillExpectedOutput(c, false);
+      RunDynamicSparseAttentionCase<BFloat16>(c, DefaultCudaExecutionProvider(),
+                                              OpTester::ExpectResult::kExpectSuccess, "",
+                                              DecodeKernelConfigs("1", "16"));
+      if (::testing::Test::HasFailure()) return;
+    }
+  }
+}
+
 // A decode CTA whose Q * key_scale does not fit fp16 evaluates its range of candidates in fp32 and publishes an fp32
 // partial for the merge kernel. Multiplying every query by 2^28 and dividing the scale by 2^28 keeps the scores while
 // pushing every CTA past fp16, for any number of splits; a second case puts a huge query on a channel whose keys are

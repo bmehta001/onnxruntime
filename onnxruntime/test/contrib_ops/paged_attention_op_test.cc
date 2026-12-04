@@ -2470,6 +2470,7 @@ TEST(PagedAttention, Cuda_FlashMultiTokenLongContextDoesNotUseVarlenSplitKv) {
           {onnxruntime::contrib::attention::kDisableDecoderAttention, "1"},
           {onnxruntime::contrib::attention::kEnableCudnnFlashAttention, "0"},
           {"ORT_ENABLE_XQA", "0"},
+          {"ORT_PAGED_ATTENTION_FLASH_MULTI_ROW_SPLIT_KV", "0"},
           {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"}}};
 
   if (DefaultCudaExecutionProvider() == nullptr) {
@@ -2497,6 +2498,73 @@ TEST(PagedAttention, Cuda_FlashMultiTokenLongContextDoesNotUseVarlenSplitKv) {
 
   EXPECT_NE(debug_output.find("SdpaKernel=FLASH_ATTENTION"), std::string::npos) << debug_output;
   EXPECT_NE(debug_output.find("NumSplits=1"), std::string::npos) << debug_output;
+#else
+  GTEST_SKIP() << "Flash Attention is not enabled in this build.";
+#endif
+}
+
+// A speculative-decoding step (one sequence, a handful of query rows, long context) splits the KV
+// range, including the drafter shape of a non-causal local window shorter than the context.
+TEST(PagedAttention, Cuda_FlashSplitKvMultiRowSingleSequence) {
+#if defined(USE_FLASH_ATTENTION)
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{
+          {onnxruntime::contrib::attention::kDisableFlashAttention, "0"},
+          {onnxruntime::contrib::attention::kDisableMemoryEfficientAttention, "1"},
+          {onnxruntime::contrib::attention::kDisableDecoderAttention, "1"},
+          {onnxruntime::contrib::attention::kEnableCudnnFlashAttention, "0"},
+          {"ORT_ENABLE_XQA", "0"},
+          {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"}}};
+
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  if (GetCudaArchitecture() < 800) {
+    GTEST_SKIP() << "Flash Attention requires compute capability 8.0 or later.";
+  }
+
+  struct SplitCase {
+    bool is_causal;
+    int local_window_size;
+    bool bf16_query;
+  };
+  for (const SplitCase& split_case : {SplitCase{true, -1, false},
+                                      SplitCase{false, 1024, true},
+                                      SplitCase{true, 1024, false}}) {
+    SCOPED_TRACE(::testing::Message() << "is_causal=" << split_case.is_causal
+                                      << " local_window_size=" << split_case.local_window_size);
+    IoBindingCase c;
+    c.batch_size = 1;
+    c.token_count = 16;
+    c.num_heads = 4;
+    c.kv_num_heads = 1;
+    c.head_size = 128;
+    c.block_size = 128;
+    c.num_blocks = 32;
+    c.max_num_blocks_per_seq = 32;
+    c.is_causal = split_case.is_causal;
+    c.local_window_size = split_case.local_window_size;
+    c.bf16_query = split_case.bf16_query;
+    c.irregular_layout = true;
+    c.cumulative_seqlens_q = {0, 16};
+    // Contexts longer and shorter than the window, with unaligned tile boundaries.
+    c.replay_past_seqlens = {{3000}, {600}, {1537}};
+    c.block_table.resize(c.max_num_blocks_per_seq);
+    for (int i = 0; i < static_cast<int>(c.block_table.size()); ++i) {
+      c.block_table[i] = (i * 13 + 7) % c.num_blocks;
+    }
+    c.attention_metadata = {16, 4096, 600};
+
+    testing::internal::CaptureStdout();
+    RunIoBindingCase(DefaultCudaExecutionProvider(), kCudaExecutionProvider, true, false, c);
+    const std::string debug_output = testing::internal::GetCapturedStdout();
+
+    EXPECT_NE(debug_output.find("SdpaKernel=FLASH_ATTENTION"), std::string::npos) << debug_output;
+    const std::string split_prefix = "NumSplits=";
+    const size_t split_pos = debug_output.find(split_prefix);
+    ASSERT_NE(split_pos, std::string::npos) << debug_output;
+    EXPECT_GT(std::stoi(debug_output.substr(split_pos + split_prefix.size())), 1) << debug_output;
+  }
 #else
   GTEST_SKIP() << "Flash Attention is not enabled in this build.";
 #endif

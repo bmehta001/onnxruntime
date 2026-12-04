@@ -1076,12 +1076,10 @@ __global__ void QsaSelectKernel(const float* block_scores, const int32_t* topk_i
     int emitted_blocks = selected;
     if (topk_indices != nullptr) {
       const int32_t* topk_row = topk_indices + static_cast<int64_t>(token) * params.state_capacity;
-      for (int rank = 0; rank < selected; ++rank) {
-        const int selected_block = topk_row[rank];
-        for (int t = static_cast<int>(threadIdx.x); t < params.compress_ratio;
-             t += static_cast<int>(blockDim.x)) {
-          out_row[rank * params.compress_ratio + t] = selected_block * params.compress_ratio + t;
-        }
+      const int selected_entries = selected * params.compress_ratio;
+      for (int e = static_cast<int>(threadIdx.x); e < selected_entries; e += static_cast<int>(blockDim.x)) {
+        const int rank = e / params.compress_ratio;
+        out_row[e] = topk_row[rank] * params.compress_ratio + (e - rank * params.compress_ratio);
       }
       __syncthreads();
     } else if (selected > 0 && use_fast_topk) {

@@ -481,16 +481,29 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
   // CUDA graph replay keeps the split count and workspace sizes fixed, but varlen sequence lengths
   // remain live device values. Partition the live tiles so a loose replay upper bound does not
   // concentrate all useful work in the first split. Fixed-length callers retain the original extent.
-  const int n_blocks_to_split =
-      cute::ceil_div(Is_even_MN ? params.seqlen_k : binfo.actual_seqlen_k, kBlockN);
-  const int n_blocks_per_split = cute::ceil_div(n_blocks_to_split, num_n_splits);
-  const int n_block_min = !Is_local
-                              ? n_split_idx * n_blocks_per_split
-                              : std::max(n_split_idx * n_blocks_per_split, (m_block * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q - params.window_size_left) / kBlockN);
-  int n_block_max = std::min(cute::ceil_div(binfo.actual_seqlen_k, kBlockN), (n_split_idx + 1) * n_blocks_per_split);
-  if (Is_causal || Is_local) {
-    n_block_max = std::min(n_block_max,
-                           cute::ceil_div((m_block + 1) * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q + params.window_size_right, kBlockN));
+  int n_block_min;
+  int n_block_max;
+  if (Is_local && params.split_kv_window_partition) {
+    const int window_block_min =
+        std::max(0, (m_block * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q - params.window_size_left) / kBlockN);
+    const int window_block_max =
+        std::min(cute::ceil_div(binfo.actual_seqlen_k, kBlockN),
+                 cute::ceil_div((m_block + 1) * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q + params.window_size_right, kBlockN));
+    const int n_blocks_per_split = cute::ceil_div(std::max(0, window_block_max - window_block_min), num_n_splits);
+    n_block_min = window_block_min + n_split_idx * n_blocks_per_split;
+    n_block_max = std::min(window_block_max, n_block_min + n_blocks_per_split);
+  } else {
+    const int n_blocks_to_split =
+        cute::ceil_div(Is_even_MN ? params.seqlen_k : binfo.actual_seqlen_k, kBlockN);
+    const int n_blocks_per_split = cute::ceil_div(n_blocks_to_split, num_n_splits);
+    n_block_min = !Is_local
+                      ? n_split_idx * n_blocks_per_split
+                      : std::max(n_split_idx * n_blocks_per_split, (m_block * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q - params.window_size_left) / kBlockN);
+    n_block_max = std::min(cute::ceil_div(binfo.actual_seqlen_k, kBlockN), (n_split_idx + 1) * n_blocks_per_split);
+    if (Is_causal || Is_local) {
+      n_block_max = std::min(n_block_max,
+                             cute::ceil_div((m_block + 1) * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q + params.window_size_right, kBlockN));
+    }
   }
   if (n_block_min >= n_block_max) {  // This also covers the case where n_block_max <= 0
     // We exit early and write 0 to gOaccum and -inf to gLSEaccum.
