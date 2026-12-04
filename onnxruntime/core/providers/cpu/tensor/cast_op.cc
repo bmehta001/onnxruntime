@@ -2,7 +2,9 @@
 // Licensed under the MIT License.
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <type_traits>
 
@@ -16,6 +18,7 @@
 #include "core/framework/element_type_lists.h"
 #include "core/framework/int2.h"
 #include "core/framework/op_kernel.h"
+#include "core/platform/threadpool.h"
 #include "core/providers/cpu/tensor/utils.h"
 #include "core/providers/op_kernel_type_control.h"
 #include "core/util/math_cpuonly.h"
@@ -563,6 +566,33 @@ struct TensorCaster<float, MLFloat16> {
     auto in_data = in.Data<float>();
     const size_t shape_size = narrow<size_t>(shape.Size());
     MlasConvertFloatToHalfBufferInParallel(in_data, out_data, shape_size, ctx.GetOperatorThreadPool());
+  }
+};
+
+// Match Eigen's round-to-nearest-even and sign-preserving canonical NaN, without branches that prevent vectorization.
+void ConvertFloatToBFloat16(const float* in, BFloat16* out, std::ptrdiff_t count) {
+  for (std::ptrdiff_t i = 0; i < count; ++i) {
+    uint32_t bits;
+    std::memcpy(&bits, in + i, sizeof(bits));
+    const uint32_t rounded = (bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16;
+    const uint32_t quiet_nan = ((bits >> 16) & 0x8000u) | 0x7FC0u;
+    const uint32_t nan_mask = 0u - static_cast<uint32_t>((bits & 0x7FFFFFFFu) > 0x7F800000u);
+    out[i].val = static_cast<uint16_t>((quiet_nan & nan_mask) | (rounded & ~nan_mask));
+  }
+}
+
+template <>
+struct TensorCaster<float, BFloat16> {
+  void Cast(const OpKernelContext& ctx, const TensorShape& shape, const Tensor& in, Tensor& out) const {
+    const std::ptrdiff_t shape_size = narrow<std::ptrdiff_t>(shape.Size());
+    const float* in_data = in.Data<float>();
+    BFloat16* out_data = out.MutableData<BFloat16>();
+    const TensorOpCost cost{static_cast<double>(sizeof(float)), static_cast<double>(sizeof(BFloat16)), 4.0};
+    concurrency::ThreadPool::TryParallelFor(
+        ctx.GetOperatorThreadPool(), shape_size, cost,
+        [in_data, out_data](std::ptrdiff_t begin, std::ptrdiff_t end) {
+          ConvertFloatToBFloat16(in_data + begin, out_data + begin, end - begin);
+        });
   }
 };
 
