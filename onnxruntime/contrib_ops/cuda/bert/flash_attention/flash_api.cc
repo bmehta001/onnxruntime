@@ -406,17 +406,18 @@ Status mha_varlen_fwd(const cudaDeviceProp& dprops,
   params.dprops = &dprops;
   const bool pure_decode = max_seqlen_q == 1 && total_q == batch_size;
   if (num_splits > 1) {
-    ORT_RETURN_IF_NOT(pure_decode,
-                      "FlashAttention varlen split-KV requires exactly one query token per sequence.");
+    // The split-combine kernel addresses the output as a dense [batch, seqlen_q, heads, head_size]
+    // tensor. That matches the packed varlen layout for pure decode (one row per batch) and for a
+    // single sequence (cu_seqlens_q[0] == 0), but not for a ragged multi-sequence batch.
+    ORT_RETURN_IF_NOT(pure_decode || batch_size == 1,
+                      "FlashAttention varlen split-KV requires one query token per sequence or a single sequence.");
     ORT_RETURN_IF_NOT(softmax_lse_accum != nullptr && out_accum != nullptr,
                       "FlashAttention varlen split-KV requires LSE and output accumulator workspaces.");
-    // Varlen normally uses cu_seqlens_q and leaves the batch stride at zero. In pure decode the
-    // packed output has exactly one row per batch, so the split-combine kernel can address it as
-    // a dense [batch, 1, heads, head_size] tensor.
     params.o_batch_stride = num_heads * head_size;
     params.num_splits = num_splits;
     params.softmax_lseaccum_ptr = softmax_lse_accum;
     params.oaccum_ptr = out_accum;
+    params.split_kv_window_partition = true;
   }
   if (paged_KV) {
     params.block_table = block_table;

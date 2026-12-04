@@ -64,6 +64,11 @@ class PagedAttention final : public CudaKernel {
   bool enable_cudnn_paged_;
   bool auto_enable_cudnn_paged_;
   bool skip_input_sanitizer_;
+  // Flash split-KV for a single sequence with several query rows (speculative-decoding drafters
+  // and verifiers). ORT_PAGED_ATTENTION_FLASH_MULTI_ROW_SPLIT_KV: 0 disables it, 1 (default) splits
+  // only when attention_metadata proves a long enough KV context on every replay, 2 also splits
+  // when no such lower bound is supplied.
+  int flash_multi_row_split_kv_mode_;
   // -1 = not yet resolved, 0 = the kernel needs more shared memory than this device allows,
   // 1 = it fits. Resolved once per node because it only depends on head_size / group size.
   mutable std::atomic<int> xqa_shared_memory_ok_{-1};
