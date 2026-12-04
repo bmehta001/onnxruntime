@@ -1720,6 +1720,57 @@ TEST(GatedDeltaNetTest, DirectPackedQkvBFloat16ExactParity) {
   TestDirectPackedQkvParity<BFloat16>();
 }
 
+// The chunked engine (and its recurrent tail pass) reads packed QKV in place; it must match the
+// unpacking copy that ORT_GDN_DIRECT_PACKED_QKV=0 restores, bit for bit.
+TEST(GatedDeltaNetTest, ChunkedDirectPackedQkvMatchesUnpackedCopy) {
+  if (NeedSkipGatedDeltaNetTest()) return;
+  struct Case {
+    int tokens_per_row;
+    int chunk_size;
+    bool capture;
+  };
+  for (const Case& c : {Case{96, 0, false}, Case{96, 32, false}, Case{77, 0, true}}) {
+    SCOPED_TRACE(MakeString("tokens_per_row=", c.tokens_per_row, " chunk_size=", c.chunk_size,
+                            " capture=", c.capture));
+    const Geometry geometry{2 * c.tokens_per_row, 2, 16, 48, kDim, kDim};
+    Options options;
+    options.qk_l2_norm = 1;
+    options.gate_activation = "softplus";
+    options.beta_activation = "sigmoid";
+    options.gates_in_input_type = true;
+    options.chunk_size = c.chunk_size;
+    Inputs inputs = MakeInputs(geometry, 211 + c.tokens_per_row);
+    if (c.capture) {
+      // Row 0 stays on the chunked engine; row 1 goes through the recurrent tail pass.
+      options.state_update_capacity = 7;
+      inputs.capture_count = {0, 7};
+      inputs.state_update_active = {1};
+    }
+    std::vector<OrtValue> copied, direct;
+    {
+      ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_GDN_DIRECT_PACKED_QKV", "0"}}};
+      RunTypedCase<BFloat16>(geometry, options, inputs, 3e-2f, 3e-2f, true, &copied,
+                             false, false, nullptr, 0, true);
+    }
+    RunTypedCase<BFloat16>(geometry, options, inputs, 3e-2f, 3e-2f, true, &direct,
+                           false, false, nullptr, 0, true);
+    ASSERT_EQ(copied.size(), direct.size());
+    for (size_t index = 0; index < copied.size(); ++index) {
+      const auto& expected = copied[index].Get<Tensor>();
+      const auto& actual = direct[index].Get<Tensor>();
+      ASSERT_EQ(expected.Shape(), actual.Shape());
+      ASSERT_EQ(expected.SizeInBytes(), actual.SizeInBytes());
+      // While capture is active, slots past capture_count are unspecified, so compare only row 1.
+      const size_t offset = index == 2 ? expected.SizeInBytes() / 2 : 0;
+      EXPECT_EQ(std::memcmp(static_cast<const char*>(expected.DataRaw()) + offset,
+                            static_cast<const char*>(actual.DataRaw()) + offset,
+                            expected.SizeInBytes() - offset),
+                0)
+          << "output=" << index;
+    }
+  }
+}
+
 template <typename T>
 void TestQwenS2PackedParity() {
   if (NeedSkipGatedDeltaNetTest()) return;

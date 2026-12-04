@@ -27,7 +27,7 @@ struct VariantPack {
   const void* decay = nullptr;             // [total_tokens, Hv] or [total_tokens, Hv, K]
   const void* beta = nullptr;              // [total_tokens, Hv]
   bool gates_in_input_type = false;        // gate buffers contain T instead of float
-  bool packed_qkv = false;                 // short decode reads packed Q/K/V without unpacking
+  bool packed_qkv = false;                 // query/key/value point into one packed [.., Q|K|V] row
   const float* initial_state = nullptr;    // [B, Hv, V, K] V-major, may alias final_state
   const float* a_log = nullptr;            // [Hv]
   const float* dt_bias = nullptr;          // [Hv]

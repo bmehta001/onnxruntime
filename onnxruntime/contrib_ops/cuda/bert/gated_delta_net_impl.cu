@@ -511,9 +511,12 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
   // Uniform across the CTA: seq_len depends only on blockIdx.x.
   if (IsRecurrentTailRow(pack, p, b, seq_len)) return;
 
-  const int64_t q_stride = static_cast<int64_t>(p.num_heads_q) * DK;
-  const int64_t k_stride = static_cast<int64_t>(p.num_heads_k) * DK;
   const int64_t v_stride = static_cast<int64_t>(p.num_heads_v) * DV;
+  const int64_t packed_stride = (static_cast<int64_t>(p.num_heads_q) + p.num_heads_k) * DK + v_stride;
+  const int64_t q_stride = pack.packed_qkv ? packed_stride : static_cast<int64_t>(p.num_heads_q) * DK;
+  const int64_t k_stride = pack.packed_qkv ? packed_stride : static_cast<int64_t>(p.num_heads_k) * DK;
+  // Output rows are always unpacked; only the value input can be strided.
+  const int64_t v_input_stride = pack.packed_qkv ? packed_stride : v_stride;
   const int64_t st_off = (static_cast<int64_t>(b) * p.num_heads_v + hv) * DV * DK;
 
   const bool needs_decay = pack.decay != nullptr &&
@@ -582,7 +585,7 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
           const int t = vec / (kDVB / 8), d = (vec % (kDVB / 8)) * 8;
           const int64_t tok = tok_base + chunk0 + t;
           const uint4 vv4 = (t < len)
-                                ? *reinterpret_cast<const uint4*>(pack.value + tok * v_stride + hv * DV + v0 + d)
+                                ? *reinterpret_cast<const uint4*>(pack.value + tok * v_input_stride + hv * DV + v0 + d)
                                 : make_uint4(0u, 0u, 0u, 0u);
           *reinterpret_cast<uint4*>(s.v_h + t * L::kVh + d) = vv4;
         }
@@ -613,7 +616,7 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetChunkedKernel(
       for (int idx = tid; idx < BT * kDVB; idx += kChunkedThreads) {
         const int t = idx / kDVB, d = idx % kDVB;
         const int64_t tok = tok_base + chunk0 + t;
-        const T vv = (t < len) ? pack.value[tok * v_stride + hv * DV + v0 + d] : FloatToElem<T>(0.f);
+        const T vv = (t < len) ? pack.value[tok * v_input_stride + hv * DV + v0 + d] : FloatToElem<T>(0.f);
         s.v_h[t * L::kVh + d] = vv;
         if constexpr (kCheckFp16) {
           if (t < len) {

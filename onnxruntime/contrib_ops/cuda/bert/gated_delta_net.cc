@@ -116,6 +116,9 @@ GatedDeltaNet<T>::GatedDeltaNet(const OpKernelInfo& info) : CudaKernel(info) {
   }
   fp16_state_guard_ = ReadCudaSessionSwitch(info, kOrtSessionOptionsCudaGatedDeltaNetFp16StateGuard,
                                             "ORT_GDN_FP16_STATE_GUARD", true);
+  const int direct_packed_qkv = ParseEnvironmentVariableWithDefault<int>("ORT_GDN_DIRECT_PACKED_QKV", 1);
+  ORT_ENFORCE(direct_packed_qkv == 0 || direct_packed_qkv == 1, "ORT_GDN_DIRECT_PACKED_QKV must be 0 or 1.");
+  direct_packed_qkv_ = direct_packed_qkv != 0;
 }
 
 template <typename T>
@@ -422,9 +425,14 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   const size_t query_row_bytes = static_cast<size_t>(num_heads_q) * head_size_qk * sizeof(T);
   const size_t key_row_bytes = static_cast<size_t>(num_heads_k) * head_size_qk * sizeof(T);
   const size_t value_row_bytes = static_cast<size_t>(num_heads_v) * head_size_v * sizeof(T);
-  const bool direct_packed_decode = is_packed_qkv && plan.engine == gdn::Engine::kRecurrent &&
-                                    plan.warp_specialized && total_tokens <= 8LL * batch;
-  const size_t unpacked_qkv_bytes = is_packed_qkv && !direct_packed_decode
+  // The fused chunked engine and the warp recurrent kernel (also its tail pass) take row strides,
+  // so they read packed QKV in place instead of paying a full unpack copy per call.
+  const bool warp_recurrent = plan.engine == gdn::Engine::kRecurrent && plan.warp_specialized;
+  const bool read_packed_in_place =
+      is_packed_qkv &&
+      (direct_packed_qkv_ ? (warp_recurrent || plan.engine == gdn::Engine::kChunked)
+                          : (warp_recurrent && total_tokens <= 8LL * batch));
+  const size_t unpacked_qkv_bytes = is_packed_qkv && !read_packed_in_place
                                         ? static_cast<size_t>(total_tokens) *
                                               (query_row_bytes + key_row_bytes + value_row_bytes)
                                         : 0;
@@ -438,7 +446,7 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   const CudaT* query_data = reinterpret_cast<const CudaT*>(query->Data<T>());
   const CudaT* key_data = key != nullptr ? reinterpret_cast<const CudaT*>(key->Data<T>()) : nullptr;
   const CudaT* value_data = value != nullptr ? reinterpret_cast<const CudaT*>(value->Data<T>()) : nullptr;
-  if (direct_packed_decode) {
+  if (read_packed_in_place) {
     key_data = query_data + query_row_bytes / sizeof(T);
     value_data = key_data + key_row_bytes / sizeof(T);
   } else if (is_packed_qkv) {
@@ -466,7 +474,7 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   pack.query = query_data;
   pack.key = key_data;
   pack.value = value_data;
-  pack.packed_qkv = direct_packed_decode;
+  pack.packed_qkv = read_packed_in_place;
   pack.cu_seqlens = cu_seqlens != nullptr ? cu_seqlens->Data<int32_t>() : nullptr;
   pack.capture_count = desc.state_update_active ? capture_count->Data<int32_t>() : nullptr;
   pack.decay = decay != nullptr ? decay->DataRaw() : nullptr;
