@@ -560,8 +560,8 @@ SQ4BitGemmM1Kernel_CompInt8_avx2(
 //
 // Symmetric 4-bit CompInt8 packed buffers produced by this dispatch omit QuantBBlkSum (see
 // SQ4BitGemmCompInt8OmitsBlkSum_avx2): each block sum is -scale * 8, so the packed scales carry the same
-// information. These helpers rebuild, per call, the exact float values ComputePackBlkSum would have stored
-// in the GemmFloatKernel width-16 layout, so the correction GEMM below is unchanged and bit-identical.
+// information. Small row counts consume those scales directly; larger row counts rebuild the exact float
+// values ComputePackBlkSum would have stored in the GemmFloatKernel width-16 layout.
 // The M == 1 kernel folds the zero point into its inner loop and never needs the block sums.
 //
 
@@ -696,6 +696,79 @@ DeriveSymmetricQ4BlkSum_avx2(size_t BlkLen, const float* QuantBScale, size_t Cou
     return dst;
 }
 
+template <size_t Rows>
+static void
+ApplySymmetricQ4BlkSum_avx2(
+    size_t BlkLen,
+    const float* QuantBScale,
+    size_t CountN,
+    size_t BlockCountK,
+    const float* ABlockSum,
+    float* C,
+    size_t ldc
+)
+{
+    // Four rows keep the correction accumulators and paired-block scales in registers. Beyond this,
+    // retain the packed correction GEMM to amortize derivation across more rows.
+    static_assert(Rows >= 2 && Rows <= 4);
+    assert(BlkLen >= 32);
+    // Accumulate in ascending block order from zero, then add C (including bias), as FMA3 SGEMM does
+    // for M > 1. Other SGEMM dispatches may use a different summation order.
+    const size_t full_columns = CountN / 4 * 4;
+    for (size_t n = 0; n < full_columns; n += 4) {
+        const float* scale = QuantBScale + n * BlockCountK;
+        __m128 sum[Rows];
+        for (size_t m = 0; m < Rows; ++m) {
+            sum[m] = _mm_setzero_ps();
+        }
+        size_t k = 0;
+        if (BlkLen == 32) {
+            const __m256i deinterleave = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+            for (; k + 1 < BlockCountK; k += 2) {
+                const __m256 pair = NegScaleTimesSymmetricZp(
+                    _mm256_permutevar8x32_ps(_mm256_loadu_ps(scale + k * 4), deinterleave)
+                );
+                const __m128 lo = _mm256_castps256_ps128(pair);
+                const __m128 hi = _mm256_extractf128_ps(pair, 1);
+                for (size_t m = 0; m < Rows; ++m) {
+                    const float* a = ABlockSum + m * BlockCountK + k;
+                    sum[m] = _mm_fmadd_ps(_mm_set1_ps(a[0]), lo, sum[m]);
+                    sum[m] = _mm_fmadd_ps(_mm_set1_ps(a[1]), hi, sum[m]);
+                }
+            }
+        }
+        for (; k < BlockCountK; ++k) {
+            const __m128 b = NegScaleTimesSymmetricZp(_mm_loadu_ps(scale + k * 4));
+            for (size_t m = 0; m < Rows; ++m) {
+                sum[m] = _mm_fmadd_ps(_mm_set1_ps(ABlockSum[m * BlockCountK + k]), b, sum[m]);
+            }
+        }
+        for (size_t m = 0; m < Rows; ++m) {
+            float* c = C + m * ldc + n;
+            _mm_storeu_ps(c, _mm_add_ps(_mm_loadu_ps(c), sum[m]));
+        }
+    }
+
+    // The final one to three columns are not interleaved.
+    for (size_t n = full_columns; n < CountN; ++n) {
+        const float* scale = QuantBScale + n * BlockCountK;
+        __m128 sum[Rows];
+        for (size_t m = 0; m < Rows; ++m) {
+            sum[m] = _mm_setzero_ps();
+        }
+        for (size_t k = 0; k < BlockCountK; ++k) {
+            const __m128 b = NegScaleTimesSymmetricZp(_mm_load_ss(scale + k));
+            for (size_t m = 0; m < Rows; ++m) {
+                sum[m] = _mm_fmadd_ss(_mm_load_ss(ABlockSum + m * BlockCountK + k), b, sum[m]);
+            }
+        }
+        for (size_t m = 0; m < Rows; ++m) {
+            float* c = C + m * ldc + n;
+            _mm_store_ss(c, _mm_add_ss(_mm_load_ss(c), sum[m]));
+        }
+    }
+}
+
 MLAS_FORCEINLINE
 size_t
 SQ4BitGemmKernel_BlkSum_CompInt8_avx2(
@@ -738,6 +811,17 @@ SQ4BitGemmKernel_BlkSum_CompInt8_avx2(
     float* c_blk = C;
     const float* b_blk_sum = QuantBBlkSum;
     if (b_blk_sum == nullptr) {
+        switch (CountM) {
+            case 2:
+                ApplySymmetricQ4BlkSum_avx2<2>(BlkLen, QuantBScale, CountN, BlockCountK, ABlockSum, C, ldc);
+                return CountM;
+            case 3:
+                ApplySymmetricQ4BlkSum_avx2<3>(BlkLen, QuantBScale, CountN, BlockCountK, ABlockSum, C, ldc);
+                return CountM;
+            case 4:
+                ApplySymmetricQ4BlkSum_avx2<4>(BlkLen, QuantBScale, CountN, BlockCountK, ABlockSum, C, ldc);
+                return CountM;
+        }
         b_blk_sum = DeriveSymmetricQ4BlkSum_avx2(BlkLen, QuantBScale, CountN, BlockCountK);
     }
 

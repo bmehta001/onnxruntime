@@ -237,18 +237,27 @@ class MlasSQNBitGemmTest : public MlasTestBase {
             MLAS_QNBIT_GEMM_COMPUTE_TYPE ComputeType,
             bool WithThreadpool, bool Symmetric, bool WithBias,
             const MLAS_BACKEND_KERNEL_SELECTOR_CONFIG* BackendKernelSelectorConfig = nullptr,
-            size_t BatchN = 1, size_t Lda = 0, size_t Ldc = 0, bool WithPostProcessor = false) {
+            size_t BatchN = 1, size_t Lda = 0, size_t Ldc = 0, bool WithPostProcessor = false,
+            bool CompareStoredBlkSum = false) {
     MLAS_THREADPOOL* Threadpool = WithThreadpool ? GetMlasThreadPool() : nullptr;
     const size_t lda = Lda == 0 ? K : Lda;
     const size_t ldc = Ldc == 0 ? N : Ldc;
 
-    const float* A = BufferA.GetBuffer(lda * M * BatchN);
+    uint32_t rng = 42;
+    auto fill_random = [&rng](float* data, size_t size) {
+      for (size_t i = 0; i < size; ++i) {
+        rng = rng * 1664525 + 1013904223;
+        data[i] = static_cast<float>(static_cast<int>((rng >> 16) % 2001) - 1000) / 1000.0f;
+      }
+    };
+    const float* A = CompareStoredBlkSum ? BufferA.GetFilledBuffer(lda * M * BatchN, fill_random)
+                                         : BufferA.GetBuffer(lda * M * BatchN);
 
-    const float* B = BufferB.GetBuffer(N * K);
+    const float* B = CompareStoredBlkSum ? BufferB.GetFilledBuffer(N * K, fill_random) : BufferB.GetBuffer(N * K);
 
     const float* Bias = nullptr;
     if (WithBias) {
-      Bias = BufferBias.GetBuffer(N);
+      Bias = CompareStoredBlkSum ? BufferBias.GetFilledBuffer(N, fill_random) : BufferBias.GetBuffer(N);
     }
 
 #if 0
@@ -276,6 +285,13 @@ class MlasSQNBitGemmTest : public MlasTestBase {
 
     float* C = BufferC.GetBuffer(ldc * M * BatchN, true);
     float* CReference = BufferCReference.GetBuffer(ldc * M * BatchN, true);
+    constexpr float Padding = -12345.0f;
+    if (CompareStoredBlkSum) {
+      for (size_t m = 0; m < M * BatchN; ++m) {
+        std::fill(C + m * ldc + N, C + (m + 1) * ldc, Padding);
+        std::fill(CReference + m * ldc + N, CReference + (m + 1) * ldc, Padding);
+      }
+    }
 
     // quantize B
     uint8_t* QuantBData = nullptr;
@@ -360,6 +376,42 @@ class MlasSQNBitGemmTest : public MlasTestBase {
               << "Expected: " << CReference[f] << " Actual: " << C[f] << "@[" << m << "x" << n << "], "
               << "M=" << M << ", N=" << N << ", K=" << K << ", lda=" << lda << ", ldc=" << ldc
               << ", batch=" << batch;
+        }
+      }
+    }
+
+    if (CompareStoredBlkSum) {
+      ASSERT_TRUE(Symmetric);
+      ASSERT_EQ(ComputeType, SQNBIT_CompInt8);
+      ASSERT_FALSE(WithPostProcessor);
+      const size_t BlockCountK = (K + BlkLen - 1) / BlkLen;
+      const size_t ZeroPointSize = N * ((BlockCountK + 1) / 2);
+      uint8_t* StoredZeroPoint = BufferQuantBZeroPoint.GetBuffer(ZeroPointSize);
+      std::fill_n(StoredZeroPoint, ZeroPointSize, uint8_t{0x88});
+
+      // Explicit zero points of 8 force the stored-block-sum path without changing the weights.
+      const size_t StoredPackSize = MlasQNBitGemmPackQuantBDataSize(
+          N, K, BlkBitWidth, BlkLen, true, ComputeType, BackendKernelSelectorConfig);
+      void* StoredPack = BufferPackedQuantBData.GetBuffer(StoredPackSize);
+      MlasQNBitGemmPackQuantBData(
+          N, K, BlkBitWidth, BlkLen, ComputeType, QuantBData, StoredPack,
+          QuantBScale, true, StoredZeroPoint, Threadpool, BackendKernelSelectorConfig);
+      const size_t StoredWorkspaceSize = MlasQNBitGemmBatchWorkspaceSize(
+          M, N, K, BatchN, BlkBitWidth, BlkLen, true, ComputeType, BackendKernelSelectorConfig);
+      void* StoredWorkspace = StoredWorkspaceSize == 0 ? nullptr : BufferWorkspace.GetBuffer(StoredWorkspaceSize);
+      CallGemm(M, N, K, BatchN, A, lda, QuantBData, StoredPack, QuantBScale, StoredZeroPoint,
+               Bias, CReference, ldc, StoredWorkspace, ComputeType, Threadpool,
+               BackendKernelSelectorConfig, nullptr);
+      for (size_t m = 0; m < M * BatchN; ++m) {
+        for (size_t n = 0; n < N; ++n) {
+          // FMA3 matches bitwise for M > 1; allow four ULPs for other SGEMM dispatches.
+          ASSERT_FLOAT_EQ(C[m * ldc + n], CReference[m * ldc + n])
+              << "Stored block sums differ at [" << m << ", " << n << "]"
+              << ", M=" << M << ", N=" << N << ", K=" << K << ", BlkLen=" << BlkLen;
+        }
+        for (size_t n = N; n < ldc; ++n) {
+          ASSERT_EQ(C[m * ldc + n], Padding);
+          ASSERT_EQ(CReference[m * ldc + n], Padding);
         }
       }
     }
@@ -1003,6 +1055,49 @@ class SQNBitGemmFullRangeZeroPointShortExecuteTest : public MlasTestFixture<Mlas
   bool WithThreadpool_, WithBias_;
 };
 
+#if defined(MLAS_TARGET_AMD64_IX86)
+template <size_t BlkLen>
+class SQNBitGemmSymmetricSmallMCompInt8Test : public MlasTestFixture<MlasSQNBitGemmTest<4, BlkLen>> {
+ public:
+  void TestBody() override {
+    ASSERT_TRUE(MlasIsQNBitGemmAvailable(4, BlkLen, SQNBIT_CompInt8));
+    auto* tester = this->mlas_tester;
+    for (size_t M : {2, 3, 4, 5}) {
+      for (size_t N : {1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 33}) {
+        for (size_t K : {BlkLen, 2 * BlkLen, 3 * BlkLen - 1, 5 * BlkLen + 1}) {
+          for (bool WithBias : {false, true}) {
+            tester->Test(M, N, K, SQNBIT_CompInt8, false, true, WithBias, nullptr,
+                         1, K + 7, N + 5, false, true);
+          }
+        }
+      }
+    }
+    // Alternating large/small shapes exercises scratch growth and reuse across the M=128 tile boundary.
+    for (size_t M : {129, 2, 130, 4, 512, 5, 3}) {
+      tester->Test(M, 257, 5 * BlkLen - 1, SQNBIT_CompInt8, true, true, true, nullptr,
+                   1, 5 * BlkLen + 7, 264, false, true);
+    }
+    tester->Test(2, 17, 128 * BlkLen, SQNBIT_CompInt8, false, true, false, nullptr,
+                 1, 128 * BlkLen + 7, 24, false, true);
+    tester->Test(4, 33, 129 * BlkLen - 1, SQNBIT_CompInt8, false, true, true, nullptr,
+                 1, 129 * BlkLen + 7, 40, false, true);
+  }
+
+  static size_t RegisterShortExecuteTests() {
+    if (!MlasIsQNBitGemmAvailable(4, BlkLen, SQNBIT_CompInt8)) {
+      return 0;
+    }
+    testing::RegisterTest(
+        MlasSQNBitGemmTest<4, BlkLen>::GetTestSuiteName(), "SymmetricSmallMCompInt8",
+        nullptr, nullptr, __FILE__, __LINE__,
+        []() -> MlasTestFixture<MlasSQNBitGemmTest<4, BlkLen>>* {
+          return new SQNBitGemmSymmetricSmallMCompInt8Test();
+        });
+    return 1;
+  }
+};
+#endif
+
 static size_t SQNBitGemmRegisterAllShortExecuteTests() {
   size_t count = 0;
 
@@ -1016,6 +1111,12 @@ static size_t SQNBitGemmRegisterAllShortExecuteTests() {
   count += SQNBitGemmFullRangeZeroPointShortExecuteTest<4, 64>::RegisterShortExecuteTests();
   count += SQNBitGemmFullRangeZeroPointShortExecuteTest<4, 128>::RegisterShortExecuteTests();
   count += SQNBitGemmFullRangeZeroPointShortExecuteTest<4, 256>::RegisterShortExecuteTests();
+#if defined(MLAS_TARGET_AMD64_IX86)
+  count += SQNBitGemmSymmetricSmallMCompInt8Test<32>::RegisterShortExecuteTests();
+  count += SQNBitGemmSymmetricSmallMCompInt8Test<64>::RegisterShortExecuteTests();
+  count += SQNBitGemmSymmetricSmallMCompInt8Test<128>::RegisterShortExecuteTests();
+  count += SQNBitGemmSymmetricSmallMCompInt8Test<256>::RegisterShortExecuteTests();
+#endif
   count += SQNBitGemmKleidiAIShortExecuteTest::RegisterShortExecuteTests();
 
   return count;
