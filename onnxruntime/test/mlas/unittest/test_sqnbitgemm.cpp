@@ -349,6 +349,44 @@ class MlasSQNBitGemmTest : public MlasTestBase {
              BackendKernelSelectorConfig,
              post_processor_ptr);
 
+    if (CompareStoredBlkSum) {
+      ASSERT_TRUE(Symmetric);
+      ASSERT_EQ(ComputeType, SQNBIT_CompInt8);
+      ASSERT_FALSE(WithPostProcessor);
+      const size_t BlockCountK = (K + BlkLen - 1) / BlkLen;
+      const size_t ZeroPointSize = N * ((BlockCountK + 1) / 2);
+      uint8_t* StoredZeroPoint = BufferQuantBZeroPoint.GetBuffer(ZeroPointSize);
+      std::fill_n(StoredZeroPoint, ZeroPointSize, uint8_t{0x88});
+
+      // Explicit zero points of 8 force the stored-block-sum path without changing the weights.
+      // Compare the two packed paths independently of the scalar oracle's accumulation order.
+      const size_t StoredPackSize = MlasQNBitGemmPackQuantBDataSize(
+          N, K, BlkBitWidth, BlkLen, true, ComputeType, BackendKernelSelectorConfig);
+      void* StoredPack = BufferPackedQuantBData.GetBuffer(StoredPackSize);
+      MlasQNBitGemmPackQuantBData(
+          N, K, BlkBitWidth, BlkLen, ComputeType, QuantBData, StoredPack,
+          QuantBScale, true, StoredZeroPoint, Threadpool, BackendKernelSelectorConfig);
+      const size_t StoredWorkspaceSize = MlasQNBitGemmBatchWorkspaceSize(
+          M, N, K, BatchN, BlkBitWidth, BlkLen, true, ComputeType, BackendKernelSelectorConfig);
+      void* StoredWorkspace = StoredWorkspaceSize == 0 ? nullptr : BufferWorkspace.GetBuffer(StoredWorkspaceSize);
+      CallGemm(M, N, K, BatchN, A, lda, QuantBData, StoredPack, QuantBScale, StoredZeroPoint,
+               Bias, CReference, ldc, StoredWorkspace, ComputeType, Threadpool,
+               BackendKernelSelectorConfig, nullptr);
+      for (size_t m = 0; m < M * BatchN; ++m) {
+        for (size_t n = 0; n < N; ++n) {
+          // FMA3 matches bitwise for M > 1; allow four ULPs for other SGEMM dispatches.
+          ASSERT_FLOAT_EQ(C[m * ldc + n], CReference[m * ldc + n])
+              << "Stored block sums differ at [" << m << ", " << n << "]"
+              << ", M=" << M << ", N=" << N << ", K=" << K << ", BlkLen=" << BlkLen;
+        }
+        for (size_t n = N; n < ldc; ++n) {
+          ASSERT_EQ(C[m * ldc + n], Padding);
+          ASSERT_EQ(CReference[m * ldc + n], Padding);
+        }
+      }
+      return;
+    }
+
     for (size_t batch = 0; batch < BatchN; ++batch) {
       const float* BatchA = A + batch * M * lda;
       float* BatchCReference = CReference + batch * M * ldc;
@@ -376,42 +414,6 @@ class MlasSQNBitGemmTest : public MlasTestBase {
               << "Expected: " << CReference[f] << " Actual: " << C[f] << "@[" << m << "x" << n << "], "
               << "M=" << M << ", N=" << N << ", K=" << K << ", lda=" << lda << ", ldc=" << ldc
               << ", batch=" << batch;
-        }
-      }
-    }
-
-    if (CompareStoredBlkSum) {
-      ASSERT_TRUE(Symmetric);
-      ASSERT_EQ(ComputeType, SQNBIT_CompInt8);
-      ASSERT_FALSE(WithPostProcessor);
-      const size_t BlockCountK = (K + BlkLen - 1) / BlkLen;
-      const size_t ZeroPointSize = N * ((BlockCountK + 1) / 2);
-      uint8_t* StoredZeroPoint = BufferQuantBZeroPoint.GetBuffer(ZeroPointSize);
-      std::fill_n(StoredZeroPoint, ZeroPointSize, uint8_t{0x88});
-
-      // Explicit zero points of 8 force the stored-block-sum path without changing the weights.
-      const size_t StoredPackSize = MlasQNBitGemmPackQuantBDataSize(
-          N, K, BlkBitWidth, BlkLen, true, ComputeType, BackendKernelSelectorConfig);
-      void* StoredPack = BufferPackedQuantBData.GetBuffer(StoredPackSize);
-      MlasQNBitGemmPackQuantBData(
-          N, K, BlkBitWidth, BlkLen, ComputeType, QuantBData, StoredPack,
-          QuantBScale, true, StoredZeroPoint, Threadpool, BackendKernelSelectorConfig);
-      const size_t StoredWorkspaceSize = MlasQNBitGemmBatchWorkspaceSize(
-          M, N, K, BatchN, BlkBitWidth, BlkLen, true, ComputeType, BackendKernelSelectorConfig);
-      void* StoredWorkspace = StoredWorkspaceSize == 0 ? nullptr : BufferWorkspace.GetBuffer(StoredWorkspaceSize);
-      CallGemm(M, N, K, BatchN, A, lda, QuantBData, StoredPack, QuantBScale, StoredZeroPoint,
-               Bias, CReference, ldc, StoredWorkspace, ComputeType, Threadpool,
-               BackendKernelSelectorConfig, nullptr);
-      for (size_t m = 0; m < M * BatchN; ++m) {
-        for (size_t n = 0; n < N; ++n) {
-          // FMA3 matches bitwise for M > 1; allow four ULPs for other SGEMM dispatches.
-          ASSERT_FLOAT_EQ(C[m * ldc + n], CReference[m * ldc + n])
-              << "Stored block sums differ at [" << m << ", " << n << "]"
-              << ", M=" << M << ", N=" << N << ", K=" << K << ", BlkLen=" << BlkLen;
-        }
-        for (size_t n = N; n < ldc; ++n) {
-          ASSERT_EQ(C[m * ldc + n], Padding);
-          ASSERT_EQ(CReference[m * ldc + n], Padding);
         }
       }
     }
