@@ -380,6 +380,21 @@ class ReduceAggregatorSum : public ReduceAggregator<T, T> {
     if (is_small) {
       tp = nullptr;
     }
+    // A single row block needs no partial buffers. Keep the baseline RK loop for small inputs and short wide
+    // FP64 rows, using the same shape-only choice at every thread count. Columns can be scheduled independently.
+    if (n_batch == 1 &&
+        (is_small || (std::is_same_v<T, double> && N > kMaxColTile && n_rows * N <= kMaxTaskElements))) {
+      memcpy(out, data, SafeInt<size_t>(N) * sizeof(T));
+      concurrency::ThreadPool::TryParallelFor(
+          tp, onnxruntime::narrow<std::ptrdiff_t>(N), ParallelReduceFastCost(1, n_rows, sizeof(T), 6),
+          [data, out, N, n_rows](ptrdiff_t begin, ptrdiff_t end) {
+            for (int64_t row = 1; row < n_rows; ++row) {
+              EigenVectorArrayMap<T>(out + begin, end - begin) += ConstEigenVectorArrayMap<T>(
+                  data + row * N + begin, end - begin);
+            }
+          });
+      return;
+    }
     // Partition rows by shape, not thread count, to keep the accumulation order fixed.
     const int64_t canonical_col_tiles = is_small ? 1 : (N + kMaxColTile - 1) / kMaxColTile;
     const int64_t canonical_col_tile = (N + canonical_col_tiles - 1) / canonical_col_tiles;
