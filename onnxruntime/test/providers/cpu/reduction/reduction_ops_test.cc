@@ -6122,6 +6122,8 @@ TEST(ReductionOpTest, ReduceSumMean_RK_KRK_FastPath_ThreadCountInvariant) {
       {1, 65536, 16},
       {1, 64, 65536},
       {1, 64, 4096},
+      {1, 64, 4097},
+      {1, 65, 4096},
       {1, 65, 4097},
       {1, 513, 2048},
       {1, 513, 2049},
@@ -6268,6 +6270,100 @@ TEST(ReductionOpTest, ReduceSumMean_RK_KRK_FastPath_SmallSequentialOrder) {
   };
   run(float{});
   run(double{});
+}
+
+TEST(ReductionOpTest, ReduceSumMean_RK_KRK_FastPath_SingleBlockSequentialOrder) {
+  auto allocator = std::make_shared<CPUAllocator>();
+  auto run = [&](auto type_tag) {
+    using T = decltype(type_tag);
+    std::vector<std::array<int64_t, 2>> shapes = {{1, 7}, {5, 7}, {64, 512}};
+    if constexpr (std::is_same_v<T, double>) {
+      shapes.push_back({64, 4095});
+      shapes.push_back({64, 4096});
+    }
+    const T large = std::ldexp(static_cast<T>(1), std::numeric_limits<T>::digits);
+    for (const auto& [n_rows, n_cols] : shapes) {
+      SCOPED_TRACE(MakeString("shape=[", n_rows, ",", n_cols, "]"));
+      Tensor input(DataTypeImpl::GetType<T>(), TensorShape({1, n_rows, n_cols}), allocator);
+      T* in = input.MutableData<T>();
+      std::fill_n(in, input.Shape().Size(), static_cast<T>(0));
+      for (int64_t c = 0; c < n_cols; ++c) {
+        const T sign = c % 2 ? static_cast<T>(-1) : static_cast<T>(1);
+        in[c] = sign * large;
+        if (n_rows > 34) {
+          in[33 * n_cols + c] = sign;
+          in[34 * n_cols + c] = -sign * large;
+        }
+      }
+      std::vector<T> expected_sum(in, in + n_cols);
+      for (int64_t r = 1; r < n_rows; ++r) {
+        for (int64_t c = 0; c < n_cols; ++c) {
+          expected_sum[static_cast<size_t>(c)] += in[r * n_cols + c];
+        }
+      }
+      auto expected_mean = expected_sum;
+      for (auto& value : expected_mean) value /= static_cast<T>(n_rows);
+
+      const std::vector<int64_t> rk_shape = {n_rows, n_cols};
+      const std::vector<int64_t> krk_shape = {1, n_rows, n_cols};
+      for (int num_threads : {0, 1, 2, 3, 8}) {
+        std::unique_ptr<concurrency::ThreadPool> pool;
+        if (num_threads > 0) {
+          OrtThreadPoolParams params;
+          params.thread_pool_size = num_threads;
+          params.allow_spinning = false;
+          pool = concurrency::CreateThreadPool(&Env::Default(), params, concurrency::ThreadPoolType::INTRA_OP);
+        }
+        for (bool rk : {false, true}) {
+          Tensor sum(DataTypeImpl::GetType<T>(), TensorShape({n_cols}), allocator);
+          Tensor mean(DataTypeImpl::GetType<T>(), TensorShape({n_cols}), allocator);
+          if (rk) {
+            ReduceAggregatorSum<T>::FastReduceRK(input, rk_shape, sum, pool.get());
+            ReduceAggregatorMean<T>::FastReduceRK(input, rk_shape, mean, pool.get());
+          } else {
+            ReduceAggregatorSum<T>::FastReduceKRK(input, krk_shape, sum, pool.get());
+            ReduceAggregatorMean<T>::FastReduceKRK(input, krk_shape, mean, pool.get());
+          }
+          ASSERT_EQ(0, std::memcmp(expected_sum.data(), sum.Data<T>(), expected_sum.size() * sizeof(T)))
+              << "threads=" << num_threads << " rk=" << rk;
+          ASSERT_EQ(0, std::memcmp(expected_mean.data(), mean.Data<T>(), expected_mean.size() * sizeof(T)))
+              << "threads=" << num_threads << " rk=" << rk;
+        }
+      }
+    }
+  };
+  run(float{});
+  run(double{});
+}
+
+TEST(ReductionOpTest, ReduceSumMean_RK_KRK_FastPath_AboveSingleBlockThreshold) {
+  constexpr int64_t n_rows = 65, n_cols = 4096;
+  auto allocator = std::make_shared<CPUAllocator>();
+  Tensor input(DataTypeImpl::GetType<double>(), TensorShape({n_rows, n_cols}), allocator);
+  double* in = input.MutableData<double>();
+  std::fill_n(in, input.Shape().Size(), 0.0);
+  const double large = std::ldexp(1.0, std::numeric_limits<double>::digits);
+  for (int64_t c = 0; c < n_cols; ++c) {
+    in[c] = large;
+    in[33 * n_cols + c] = 1.0;
+    in[34 * n_cols + c] = -large;
+  }
+  const std::vector<int64_t> rk_shape = {n_rows, n_cols};
+  for (int num_threads : {1, 3, 8}) {
+    OrtThreadPoolParams params;
+    params.thread_pool_size = num_threads;
+    params.allow_spinning = false;
+    auto pool = concurrency::CreateThreadPool(&Env::Default(), params, concurrency::ThreadPoolType::INTRA_OP);
+    Tensor sum(DataTypeImpl::GetType<double>(), TensorShape({n_cols}), allocator);
+    Tensor mean(DataTypeImpl::GetType<double>(), TensorShape({n_cols}), allocator);
+    ReduceAggregatorSum<double>::FastReduceRK(input, rk_shape, sum, pool.get());
+    ReduceAggregatorMean<double>::FastReduceRK(input, rk_shape, mean, pool.get());
+    // The existing two-block association keeps the small term; a sequential sum would lose it.
+    for (int64_t c = 0; c < n_cols; ++c) {
+      ASSERT_EQ(sum.Data<double>()[c], 1.0);
+      ASSERT_EQ(mean.Data<double>()[c], 1.0 / static_cast<double>(n_rows));
+    }
+  }
 }
 
 TEST(ReductionOpTest, ReduceMean_RK_keepdims_large_odd) {
