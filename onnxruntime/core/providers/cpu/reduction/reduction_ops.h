@@ -12,6 +12,7 @@
 
 #ifndef SHARED_PROVIDER
 #include "core/common/common.h"
+#include "core/common/cpuid_info.h"
 #include "core/common/optional.h"
 #include "core/framework/op_kernel.h"
 #include "core/providers/cpu/containers.h"
@@ -306,7 +307,7 @@ class ReduceAggregatorSum : public ReduceAggregator<T, T> {
     return FastReduceKind::kKR | FastReduceKind::kRK | FastReduceKind::kKRK | FastReduceKind::kRKR;
   }
 
-  // The floating-point FastReduceRK/FastReduceKRK size their tasks from the shape and thread count.
+  // The floating-point FastReduceRK/FastReduceKRK split any shape into tasks of bounded size.
   static inline bool FastReduceRKAndKRKScaleToAnyShape() { return !std::is_integral_v<T>; }
 
   static void FastReduceKR(const Tensor& input, const gsl::span<const int64_t>& fast_shape,
@@ -366,8 +367,11 @@ class ReduceAggregatorSum : public ReduceAggregator<T, T> {
                                 concurrency::ThreadPool* tp) {
     // Column tile size in elements; keeps a task's accumulator tile resident in L1.
     constexpr int64_t kMaxColTile = 2048;
-    // Minimum number of input elements per task so that small inputs are not over-split.
+    // Inputs with at most this many elements are reduced by a single task.
     constexpr int64_t kMinElementsPerTask = 32768;
+    constexpr int64_t kTargetTasks = 16;
+    constexpr int64_t kMinTaskElements = 65536;
+    constexpr int64_t kMaxTaskElements = 262144;
 
     if (n_batch == 0 || n_rows == 0 || N == 0) {
       return;
@@ -376,29 +380,40 @@ class ReduceAggregatorSum : public ReduceAggregator<T, T> {
     if (is_small) {
       tp = nullptr;
     }
-    const int64_t dop = concurrency::ThreadPool::DegreeOfParallelism(tp);
-    // Batches alone provide enough parallelism when n_batch >= dop; keep full rows so each GEMV is as long as
-    // possible. Otherwise split columns into tiles to create more tasks.
-    const int64_t n_col_tiles = n_batch >= dop ? 1 : (N + kMaxColTile - 1) / kMaxColTile;
-    const int64_t col_tile = (N + n_col_tiles - 1) / n_col_tiles;
+    // Partition rows by shape, not thread count, to keep the accumulation order fixed.
+    const int64_t canonical_col_tiles = is_small ? 1 : (N + kMaxColTile - 1) / kMaxColTile;
+    const int64_t canonical_col_tile = (N + canonical_col_tiles - 1) / canonical_col_tiles;
+    const int64_t elements_per_task =
+        std::clamp(n_batch * n_rows * N / kTargetTasks, kMinTaskElements, kMaxTaskElements);
+    const int64_t target_rows = std::max<int64_t>(1, elements_per_task / canonical_col_tile);
+    const int64_t n_row_blocks = is_small ? 1 : std::max<int64_t>(1, n_rows / target_rows);
+    // Balance the remainder across nonempty blocks instead of creating a nearly empty tail task.
+    const int64_t block_rows = n_rows / n_row_blocks;
+    const int64_t extra_rows = n_rows % n_row_blocks;
+    const int64_t rows_per_block = block_rows + (extra_rows != 0);
 
-    int64_t n_row_blocks = 1;
-    if (n_batch * n_col_tiles < dop) {
-      const int64_t max_blocks_by_work = std::max<int64_t>(1, n_rows * col_tile / kMinElementsPerTask);
-      n_row_blocks = std::min({(dop + n_batch * n_col_tiles - 1) / (n_batch * n_col_tiles),
-                               max_blocks_by_work, n_rows});
+    // Wide double rows already provide contiguous vector work; DGEMM would first copy them into packed panels.
+    const bool use_gemv = !is_small && !(std::is_same_v<T, double> && N > kMaxColTile) &&
+                          N <= std::numeric_limits<int>::max() && rows_per_block <= std::numeric_limits<int>::max();
+
+    // Only the element-wise loop and AVX M == 1 SGEMM accumulate independently of column grouping.
+    // Other GEMM paths may choose their K blocking from N, so their column tiles must remain fixed.
+    bool col_grouping_invariant = !use_gemv;
+#if (defined(_M_AMD64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && !defined(FORCE_GENERIC_ALGORITHMS)
+    if constexpr (std::is_same_v<T, float>) {
+      col_grouping_invariant = col_grouping_invariant || CPUIDInfo::GetCPUIDInfo().HasAVX();
     }
-    const int64_t rows_per_block = (n_rows + n_row_blocks - 1) / n_row_blocks;
-    n_row_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
+#endif
+    const int64_t n_col_tiles =
+        col_grouping_invariant && n_batch * n_row_blocks >= concurrency::ThreadPool::DegreeOfParallelism(tp)
+            ? 1
+            : canonical_col_tiles;
+    const int64_t col_tile = (N + n_col_tiles - 1) / n_col_tiles;
     const int64_t tasks_per_batch = n_row_blocks * n_col_tiles;
 
     // Row block 0 accumulates directly into the output; the others use scratch buffers.
     std::vector<T> partials(SafeInt<size_t>(n_batch) * (n_row_blocks - 1) * onnxruntime::narrow<size_t>(N));
     T* partials_data = partials.data();
-    // Each task sums its rows as a GEMV with a vector of ones, which uses MLAS's M == 1 kernel. Small inputs use
-    // a plain loop to avoid the GEMV setup cost.
-    const bool use_gemv = !is_small && N <= std::numeric_limits<int>::max() &&
-                          rows_per_block <= std::numeric_limits<int>::max();
     std::vector<T> ones(use_gemv ? onnxruntime::narrow<size_t>(rows_per_block) : 0, static_cast<T>(1));
     const T* ones_data = ones.data();
 
@@ -409,8 +424,8 @@ class ReduceAggregatorSum : public ReduceAggregator<T, T> {
           const int64_t row_block = (task % tasks_per_batch) / n_col_tiles;
           const int64_t c0 = (task % n_col_tiles) * col_tile;
           const int64_t width = std::min(col_tile, N - c0);
-          const int64_t r_begin = row_block * rows_per_block;
-          const int64_t r_end = std::min(n_rows, r_begin + rows_per_block);
+          const int64_t r_begin = row_block * block_rows + std::min(row_block, extra_rows);
+          const int64_t r_end = r_begin + block_rows + (row_block < extra_rows);
 
           T* acc_data = (row_block == 0 ? out + batch * N
                                         : partials_data + (batch * (n_row_blocks - 1) + row_block - 1) * N) +
@@ -426,14 +441,9 @@ class ReduceAggregatorSum : public ReduceAggregator<T, T> {
           }
           EigenVectorArrayMap<T> acc(acc_data, width);
           acc = ConstEigenVectorArrayMap<T>(p, width);
-          int64_t r = r_begin + 1;
           p += N;
-          // Add four rows per pass to cut accumulator loads/stores.
-          for (; r + 4 <= r_end; r += 4, p += 4 * N) {
-            acc += (ConstEigenVectorArrayMap<T>(p, width) + ConstEigenVectorArrayMap<T>(p + N, width)) +
-                   (ConstEigenVectorArrayMap<T>(p + 2 * N, width) + ConstEigenVectorArrayMap<T>(p + 3 * N, width));
-          }
-          for (; r < r_end; ++r, p += N) {
+          // Preserve the generic path's sequential row order for small inputs.
+          for (int64_t r = r_begin + 1; r < r_end; ++r, p += N) {
             acc += ConstEigenVectorArrayMap<T>(p, width);
           }
         });
