@@ -475,16 +475,30 @@ void LogSumExpFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_row
                            concurrency::ThreadPool* tp) {
   constexpr int64_t kMinElementsPerTask = 32768;
   constexpr int64_t kElementsPerTask = 65536;
+  constexpr int64_t kTargetTasks = 8;
   if (n_batch == 0 || n_rows == 0 || N == 0) {
     return;
   }
-  if (n_batch * n_rows * N <= kMinElementsPerTask) {
+  const bool is_small_input = n_batch * n_rows * N <= kMinElementsPerTask;
+  if (is_small_input) {
     tp = nullptr;
   }
   const int64_t n_col_tiles = (N + kLogSumExpChunk - 1) / kLogSumExpChunk;
   const int64_t col_tile = (N + n_col_tiles - 1) / n_col_tiles;
-  const int64_t rows_per_block = std::min(n_rows, std::max<int64_t>(1, kElementsPerTask / col_tile));
-  const int64_t n_row_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
+  int64_t rows_per_block = std::min(n_rows, std::max<int64_t>(1, kElementsPerTask / col_tile));
+  int64_t n_row_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
+  int64_t extra_rows = 0;
+  const int64_t n_column_tasks = n_batch * n_col_tiles;
+  // Tall, narrow inputs may have little parallelism despite substantial exp work. Split only
+  // when there is room for more row blocks, independently of the thread pool.
+  const int64_t target_row_blocks = is_small_input || n_column_tasks >= kTargetTasks
+                                        ? 0
+                                        : std::min(n_rows, kTargetTasks / n_column_tasks);
+  if (target_row_blocks > n_row_blocks) {
+    n_row_blocks = target_row_blocks;
+    rows_per_block = n_rows / n_row_blocks;
+    extra_rows = n_rows % n_row_blocks;
+  }
   const int64_t tasks_per_batch = n_row_blocks * n_col_tiles;
   const auto n_tasks = onnxruntime::narrow<std::ptrdiff_t>(n_batch * tasks_per_batch);
 
@@ -506,8 +520,8 @@ void LogSumExpFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_row
     t.row_block = (task % tasks_per_batch) / n_col_tiles;
     t.c0 = (task % n_col_tiles) * col_tile;
     t.width = std::min(col_tile, N - t.c0);
-    t.r_begin = t.row_block * rows_per_block;
-    t.r_end = std::min(n_rows, t.r_begin + rows_per_block);
+    t.r_begin = t.row_block * rows_per_block + std::min(t.row_block, extra_rows);
+    t.r_end = std::min(n_rows, t.r_begin + rows_per_block + (t.row_block < extra_rows));
     return t;
   };
 
@@ -545,11 +559,13 @@ void LogSumExpFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_row
     ConstEigenVectorArrayMap<T> m(shift_data + t.batch * N + t.c0, t.width);
     acc.setZero();
     const int64_t rows_per_chunk = kLogSumExpChunk / t.width;
-    const T* p = data + (t.batch * n_rows + t.r_begin) * N + t.c0;
+    const T* batch_data = data + t.batch * n_rows * N + t.c0;
     for (int64_t r = t.r_begin; r < t.r_end; r += rows_per_chunk) {
       const int64_t nr = std::min(rows_per_chunk, t.r_end - r);
-      for (int64_t i = 0; i < nr; ++i, p += N) {
-        EigenVectorArrayMap<T>(buf + i * t.width, t.width) = ConstEigenVectorArrayMap<T>(p, t.width) - m;
+      // Index each read row rather than stepping past the last one, which can leave the input array.
+      for (int64_t i = 0; i < nr; ++i) {
+        EigenVectorArrayMap<T>(buf + i * t.width, t.width) =
+            ConstEigenVectorArrayMap<T>(batch_data + (r + i) * N, t.width) - m;
       }
       ExpInPlace(buf, nr * t.width);
       for (int64_t i = 0; i < nr; ++i) {
@@ -673,8 +689,8 @@ struct RowSumOp {
 };
 
 // Reduces the middle axis of a [n_batch, n_rows, N] tensor into [n_batch, N] with an element-wise row operation.
-// The work is split into (batch, row block, column tile) tasks whose partition depends only on the shape, and the
-// row block results are merged in a fixed order, so the result does not depend on the number of threads.
+// The work is split into (batch, row block, column tile) tasks, and the row block results are merged in a fixed
+// order. Operations for which block boundaries affect rounding use a shape-only partition.
 template <typename T, typename Op>
 void TiledRowReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N,
                       concurrency::ThreadPool* tp) {
@@ -694,7 +710,13 @@ void TiledRowReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, in
   const int64_t col_tile = (N + n_col_tiles - 1) / n_col_tiles;
   const int64_t elements_per_task =
       std::clamp(n_batch * n_rows * N / kTargetTasks, kMinTaskElements, kMaxTaskElements);
-  const int64_t rows_per_block = std::min(n_rows, std::max<int64_t>(1, elements_per_task / col_tile));
+  int64_t rows_per_block = std::min(n_rows, std::max<int64_t>(1, elements_per_task / col_tile));
+  if constexpr (std::is_same_v<Op, MaxMinRowOp<T, false>>) {
+    // The ordered min fold is bitwise identical with or without row blocks.
+    if (concurrency::ThreadPool::DegreeOfParallelism(tp) == 1) {
+      rows_per_block = n_rows;
+    }
+  }
   const int64_t n_row_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
   const int64_t tasks_per_batch = n_row_blocks * n_col_tiles;
   const auto n_tasks = onnxruntime::narrow<std::ptrdiff_t>(n_batch * tasks_per_batch);
