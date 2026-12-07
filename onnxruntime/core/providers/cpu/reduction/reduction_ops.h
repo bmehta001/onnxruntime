@@ -456,9 +456,10 @@ class ReduceAggregatorSum : public ReduceAggregator<T, T> {
           }
           EigenVectorArrayMap<T> acc(acc_data, width);
           acc = ConstEigenVectorArrayMap<T>(p, width);
-          p += N;
-          // Preserve the generic path's sequential row order for small inputs.
-          for (int64_t r = r_begin + 1; r < r_end; ++r, p += N) {
+          // Preserve the generic path's sequential row order for small inputs. Advance only before a row is
+          // read: with a nonzero column offset, stepping past the final row would leave the input array.
+          for (int64_t r = r_begin + 1; r < r_end; ++r) {
+            p += N;
             acc += ConstEigenVectorArrayMap<T>(p, width);
           }
         });
@@ -472,7 +473,9 @@ class ReduceAggregatorSum : public ReduceAggregator<T, T> {
             const int64_t width = std::min(col_tile, N - c0);
             EigenVectorArrayMap<T> acc(out + batch * N + c0, width);
             const T* partial = partials_data + batch * (n_row_blocks - 1) * N + c0;
-            for (int64_t b = 0; b < n_row_blocks - 1; ++b, partial += N) {
+            acc += ConstEigenVectorArrayMap<T>(partial, width);
+            for (int64_t b = 2; b < n_row_blocks; ++b) {
+              partial += N;
               acc += ConstEigenVectorArrayMap<T>(partial, width);
             }
           });
