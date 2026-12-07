@@ -7124,11 +7124,62 @@ const std::vector<std::array<int64_t, 3>>& RowReduceTestShapes() {
 }
 }  // namespace
 
+TEST(ReductionOpTest, ReduceLogSumExp_RK_KRK_NarrowRows) {
+  auto pools = MakeReductionTestThreadPools();
+  auto run = [&](auto type_tag) {
+    using T = decltype(type_tag);
+    const T inf = std::numeric_limits<T>::infinity();
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    constexpr int64_t cols = 17;
+    const std::array<std::array<int64_t, 2>, 4> shapes = {{{1, 1927}, {1, 1928}, {1, 4097}, {3, 1365}}};
+    for (const auto& [batches, rows] : shapes) {
+      SCOPED_TRACE(MakeString("shape=[", batches, ",", rows, ",", cols, "]"));
+      std::vector<T> data(static_cast<size_t>(batches * rows * cols));
+      std::vector<T> expected;
+      std::vector<T> column(static_cast<size_t>(rows));
+      for (int64_t b = 0; b < batches; ++b) {
+        for (int64_t c = 0; c < cols; ++c) {
+          for (int64_t r = 0; r < rows; ++r) {
+            T value = static_cast<T>((r * (c + 1) + b) % 103) / T{8} - T{12};
+            if (c == 0) value = -inf;
+            if (c == 1 && r == rows - 1) value = inf;
+            if (c == 2 && r == 0) value = inf;
+            if (c == 2 && r == rows - 1) value = nan;
+            data[static_cast<size_t>((b * rows + r) * cols + c)] = value;
+            column[static_cast<size_t>(r)] = value;
+          }
+          expected.push_back(ReferenceLogSumExp(column));
+        }
+      }
+      std::vector<T> serial(expected.size()), out(expected.size());
+      LogSumExpFastReduceRK(data.data(), serial.data(), batches, rows, cols, nullptr);
+      for (const auto& pool : pools) {
+        LogSumExpFastReduceRK(data.data(), out.data(), batches, rows, cols, pool.get());
+        for (size_t i = 0; i < out.size(); ++i) {
+          if (std::isnan(expected[i])) {
+            ASSERT_TRUE(std::isnan(out[i]));
+          } else if (std::isinf(expected[i])) {
+            ASSERT_EQ(expected[i], out[i]);
+          } else {
+            ASSERT_NEAR(expected[i], out[i], 1e-5 * std::max<double>(1.0, std::abs(expected[i])));
+          }
+        }
+        ASSERT_EQ(0, std::memcmp(serial.data(), out.data(), out.size() * sizeof(T)));
+      }
+    }
+  };
+  run(float{});
+  run(double{});
+}
+
 // The float/double Max/Min RK/KRK fast paths split rows into blocks, but must give bit-identical results to the
 // left fold used by the generic ReduceMax/ReduceMin loops: a NaN in the first row is the result, a later NaN is
 // ignored, and the first of equal values (+0/-0) is kept.
 TEST(ReductionOpTest, ReduceMaxMin_RK_KRK_FastPath_MatchesSequentialFold) {
   auto pools = MakeReductionTestThreadPools();
+  auto shapes = RowReduceTestShapes();
+  shapes.push_back({3, 513, 257});
+  shapes.push_back({1, 513, 2049});
   auto run = [&](auto type_tag) {
     using T = decltype(type_tag);
     const T inf = std::numeric_limits<T>::infinity();
@@ -7137,7 +7188,7 @@ TEST(ReductionOpTest, ReduceMaxMin_RK_KRK_FastPath_MatchesSequentialFold) {
     std::mt19937 gen(11);
     std::uniform_int_distribution<size_t> pick(0, values.size() - 1);
     std::uniform_int_distribution<int> percent(0, 99);
-    for (const auto& [n_batch, n_rows, n_cols] : RowReduceTestShapes()) {
+    for (const auto& [n_batch, n_rows, n_cols] : shapes) {
       SCOPED_TRACE(MakeString("shape=[", n_batch, ",", n_rows, ",", n_cols, "]"));
       std::vector<T> in(static_cast<size_t>(n_batch * n_rows * n_cols));
       for (int64_t b = 0; b < n_batch; ++b) {
@@ -7162,6 +7213,13 @@ TEST(ReductionOpTest, ReduceMaxMin_RK_KRK_FastPath_MatchesSequentialFold) {
                 break;
             }
             in[static_cast<size_t>((b * n_rows + r) * n_cols + c)] = v;
+          }
+        }
+        if (n_cols == 257 || n_cols == 2049) {
+          // Force the last column to retain the first zero's sign across row blocks and SIMD tails.
+          const T first_zero = b % 2 == 0 ? static_cast<T>(-0.0) : T{0};
+          for (int64_t r = 0; r < n_rows; ++r) {
+            in[static_cast<size_t>((b * n_rows + r + 1) * n_cols - 1)] = r == 0 ? first_zero : -first_zero;
           }
         }
       }
