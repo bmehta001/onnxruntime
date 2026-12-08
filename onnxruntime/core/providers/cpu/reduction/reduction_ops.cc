@@ -475,7 +475,7 @@ void LogSumExpFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_row
                            concurrency::ThreadPool* tp) {
   constexpr int64_t kMinElementsPerTask = 32768;
   constexpr int64_t kElementsPerTask = 65536;
-  constexpr int64_t kTargetTasks = 8;
+  constexpr int64_t kTargetTasks = 24;
   if (n_batch == 0 || n_rows == 0 || N == 0) {
     return;
   }
@@ -491,9 +491,13 @@ void LogSumExpFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_row
   const int64_t n_column_tasks = n_batch * n_col_tiles;
   // Tall, narrow inputs may have little parallelism despite substantial exp work. Split only
   // when there is room for more row blocks, independently of the thread pool.
+  // Each block keeps at least kMinBlockElements elements so that its exp work outweighs the extra merge pass. Double
+  // exp is more expensive per element, so smaller double blocks still pay off.
+  constexpr int64_t kMinBlockElements = std::is_same_v<T, float> ? 8192 : 4096;
+  const int64_t max_blocks_by_size = std::max<int64_t>(1, n_rows * col_tile / kMinBlockElements);
   const int64_t target_row_blocks = is_small_input || n_column_tasks >= kTargetTasks
                                         ? 0
-                                        : std::min(n_rows, kTargetTasks / n_column_tasks);
+                                        : std::min({n_rows, kTargetTasks / n_column_tasks, max_blocks_by_size});
   if (target_row_blocks > n_row_blocks) {
     n_row_blocks = target_row_blocks;
     rows_per_block = n_rows / n_row_blocks;
@@ -632,6 +636,79 @@ inline void MaxMinFold(T* acc, const T* p, int64_t w) {
   }
 }
 
+// Folds rows [begin, end) of p (row stride `stride`) into acc in row order, keeping column strips in registers.
+template <typename T, bool IsMax>
+inline void MaxMinFoldRows(T* acc, const T* p, int64_t stride, int64_t begin, int64_t end, int64_t w) {
+#if REDUCTION_OPS_USE_SSE2
+  int64_t j = 0;
+  if constexpr (std::is_same_v<T, float>) {
+    for (; j + 16 <= w; j += 16) {
+      __m128 a0 = _mm_loadu_ps(acc + j), a1 = _mm_loadu_ps(acc + j + 4);
+      __m128 a2 = _mm_loadu_ps(acc + j + 8), a3 = _mm_loadu_ps(acc + j + 12);
+      for (int64_t r = begin; r < end; ++r) {
+        const float* q = p + r * stride + j;
+        a0 = IsMax ? _mm_max_ps(_mm_loadu_ps(q), a0) : _mm_min_ps(_mm_loadu_ps(q), a0);
+        a1 = IsMax ? _mm_max_ps(_mm_loadu_ps(q + 4), a1) : _mm_min_ps(_mm_loadu_ps(q + 4), a1);
+        a2 = IsMax ? _mm_max_ps(_mm_loadu_ps(q + 8), a2) : _mm_min_ps(_mm_loadu_ps(q + 8), a2);
+        a3 = IsMax ? _mm_max_ps(_mm_loadu_ps(q + 12), a3) : _mm_min_ps(_mm_loadu_ps(q + 12), a3);
+      }
+      _mm_storeu_ps(acc + j, a0);
+      _mm_storeu_ps(acc + j + 4, a1);
+      _mm_storeu_ps(acc + j + 8, a2);
+      _mm_storeu_ps(acc + j + 12, a3);
+    }
+    for (; j + 4 <= w; j += 4) {
+      __m128 a = _mm_loadu_ps(acc + j);
+      for (int64_t r = begin; r < end; ++r) {
+        const __m128 b = _mm_loadu_ps(p + r * stride + j);
+        a = IsMax ? _mm_max_ps(b, a) : _mm_min_ps(b, a);
+      }
+      _mm_storeu_ps(acc + j, a);
+    }
+  } else if constexpr (std::is_same_v<T, double>) {
+    for (; j + 8 <= w; j += 8) {
+      __m128d a0 = _mm_loadu_pd(acc + j), a1 = _mm_loadu_pd(acc + j + 2);
+      __m128d a2 = _mm_loadu_pd(acc + j + 4), a3 = _mm_loadu_pd(acc + j + 6);
+      for (int64_t r = begin; r < end; ++r) {
+        const double* q = p + r * stride + j;
+        a0 = IsMax ? _mm_max_pd(_mm_loadu_pd(q), a0) : _mm_min_pd(_mm_loadu_pd(q), a0);
+        a1 = IsMax ? _mm_max_pd(_mm_loadu_pd(q + 2), a1) : _mm_min_pd(_mm_loadu_pd(q + 2), a1);
+        a2 = IsMax ? _mm_max_pd(_mm_loadu_pd(q + 4), a2) : _mm_min_pd(_mm_loadu_pd(q + 4), a2);
+        a3 = IsMax ? _mm_max_pd(_mm_loadu_pd(q + 6), a3) : _mm_min_pd(_mm_loadu_pd(q + 6), a3);
+      }
+      _mm_storeu_pd(acc + j, a0);
+      _mm_storeu_pd(acc + j + 2, a1);
+      _mm_storeu_pd(acc + j + 4, a2);
+      _mm_storeu_pd(acc + j + 6, a3);
+    }
+    for (; j + 2 <= w; j += 2) {
+      __m128d a = _mm_loadu_pd(acc + j);
+      for (int64_t r = begin; r < end; ++r) {
+        const __m128d b = _mm_loadu_pd(p + r * stride + j);
+        a = IsMax ? _mm_max_pd(b, a) : _mm_min_pd(b, a);
+      }
+      _mm_storeu_pd(acc + j, a);
+    }
+  }
+  for (; j < w; ++j) {
+    T a = acc[j];
+    for (int64_t r = begin; r < end; ++r) {
+      const T v = p[r * stride + j];
+      if constexpr (IsMax) {
+        a = a < v ? v : a;
+      } else {
+        a = a > v ? v : a;
+      }
+    }
+    acc[j] = a;
+  }
+#else
+  for (int64_t r = begin; r < end; ++r) {
+    MaxMinFold<T, IsMax>(acc, p + r * stride, w);
+  }
+#endif
+}
+
 // Folding a row block that does not start at row 0 from -inf (+inf for min) and then folding the block results in
 // order gives the same result as one left fold over all rows: NaN only sticks when it is in row 0, and the first of
 // several equal values (e.g. +0/-0) is kept.
@@ -645,7 +722,14 @@ struct MaxMinRowOp {
       MaxMinFold<T, IsMax>(acc, p, w);
     }
   }
-  static void Accumulate(T* acc, const T* p, int64_t w) { MaxMinFold<T, IsMax>(acc, p, w); }
+  static void AccumulateRows(T* acc, const T* p, int64_t stride, int64_t begin, int64_t end, int64_t w) {
+    // Folding many strided rows per register pass causes cache set conflicts for wide rows; 8 rows stay within
+    // L1 associativity.
+    constexpr int64_t kRowsPerPass = 8;
+    for (int64_t r = begin; r < end; r += kRowsPerPass) {
+      MaxMinFoldRows<T, IsMax>(acc, p, stride, r, std::min(end, r + kRowsPerPass), w);
+    }
+  }
   static void Merge(T* acc, const T* partial, int64_t w) { MaxMinFold<T, IsMax>(acc, partial, w); }
   static void Finalize(T*, int64_t) {}
 };
@@ -669,9 +753,12 @@ struct RowSumOp {
       acc[j] = RowSumTransform<T, Kind>(p[j]);
     }
   }
-  static void Accumulate(T* acc, const T* p, int64_t w) {
-    for (int64_t j = 0; j < w; ++j) {
-      acc[j] += RowSumTransform<T, Kind>(p[j]);
+  static void AccumulateRows(T* acc, const T* p, int64_t stride, int64_t begin, int64_t end, int64_t w) {
+    for (int64_t r = begin; r < end; ++r) {
+      const T* row = p + r * stride;
+      for (int64_t j = 0; j < w; ++j) {
+        acc[j] += RowSumTransform<T, Kind>(row[j]);
+      }
     }
   }
   static void Merge(T* acc, const T* partial, int64_t w) {
@@ -710,13 +797,7 @@ void TiledRowReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, in
   const int64_t col_tile = (N + n_col_tiles - 1) / n_col_tiles;
   const int64_t elements_per_task =
       std::clamp(n_batch * n_rows * N / kTargetTasks, kMinTaskElements, kMaxTaskElements);
-  int64_t rows_per_block = std::min(n_rows, std::max<int64_t>(1, elements_per_task / col_tile));
-  if constexpr (std::is_same_v<Op, MaxMinRowOp<T, false>>) {
-    // The ordered min fold is bitwise identical with or without row blocks.
-    if (concurrency::ThreadPool::DegreeOfParallelism(tp) == 1) {
-      rows_per_block = n_rows;
-    }
-  }
+  const int64_t rows_per_block = std::min(n_rows, std::max<int64_t>(1, elements_per_task / col_tile));
   const int64_t n_row_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
   const int64_t tasks_per_batch = n_row_blocks * n_col_tiles;
   const auto n_tasks = onnxruntime::narrow<std::ptrdiff_t>(n_batch * tasks_per_batch);
@@ -738,10 +819,7 @@ void TiledRowReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, in
     T* acc = n_row_blocks > 1 ? partials_data + (batch * n_row_blocks + row_block) * N + c0 : out + batch * N + c0;
     const T* p = data + (batch * n_rows + r_begin) * N + c0;
     Op::Init(acc, p, width, row_block == 0);
-    for (int64_t r = r_begin + 1; r < r_end; ++r) {
-      p += N;
-      Op::Accumulate(acc, p, width);
-    }
+    Op::AccumulateRows(acc, p, N, 1, r_end - r_begin, width);
     if (n_row_blocks == 1) {
       Op::Finalize(acc, width);
     }
