@@ -372,6 +372,9 @@ class ReduceAggregatorSum : public ReduceAggregator<T, T> {
     constexpr int64_t kTargetTasks = 16;
     constexpr int64_t kMinTaskElements = 65536;
     constexpr int64_t kMaxTaskElements = 262144;
+    // Narrowest column tile used instead of row blocks, and the AVX M == 1 SGEMM column step.
+    constexpr int64_t kMinColumnTile = 32;
+    constexpr int64_t kKernelColumnBlock = 16;
 
     if (n_batch == 0 || n_rows == 0 || N == 0) {
       return;
@@ -395,35 +398,50 @@ class ReduceAggregatorSum : public ReduceAggregator<T, T> {
           });
       return;
     }
-    // Partition rows by shape, not thread count, to keep the accumulation order fixed.
+    // Wide double rows already provide contiguous vector work; DGEMM would first copy them into packed panels.
+    // K is bounded by n_rows, so checking it covers every row block.
+    const bool use_gemv = !is_small && !(std::is_same_v<T, double> && N > kMaxColTile) &&
+                          N <= std::numeric_limits<int>::max() && n_rows <= std::numeric_limits<int>::max();
+
+    // Only the element-wise loop and AVX M == 1 SGEMM accumulate independently of column grouping.
+    // Other GEMM paths may choose their K blocking from N, so their column tiles must remain fixed.
+    bool col_grouping_invariant = !use_gemv;
+    bool avx_gemv = false;
+#if (defined(_M_AMD64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && !defined(FORCE_GENERIC_ALGORITHMS)
+    if constexpr (std::is_same_v<T, float>) {
+      avx_gemv = use_gemv && CPUIDInfo::GetCPUIDInfo().HasAVX();
+      col_grouping_invariant = col_grouping_invariant || avx_gemv;
+    }
+#endif
+    // Splitting K costs extra kernel calls, partial stores and a merge without saving arithmetic, so one thread
+    // pays for every row block. When several batches offer enough columns for kTargetTasks tiles, keep each
+    // batch in one GEMV (the baseline accumulation order) and parallelize over column tiles instead.
+    const bool column_parallel = avx_gemv && n_batch > 1 && n_batch * (N / kMinColumnTile) >= kTargetTasks;
+
+    // Otherwise partition rows by shape, not thread count, to keep the accumulation order fixed.
     const int64_t canonical_col_tiles = is_small ? 1 : (N + kMaxColTile - 1) / kMaxColTile;
     const int64_t canonical_col_tile = (N + canonical_col_tiles - 1) / canonical_col_tiles;
     const int64_t elements_per_task =
         std::clamp(n_batch * n_rows * N / kTargetTasks, kMinTaskElements, kMaxTaskElements);
     const int64_t target_rows = std::max<int64_t>(1, elements_per_task / canonical_col_tile);
-    const int64_t n_row_blocks = is_small ? 1 : std::max<int64_t>(1, n_rows / target_rows);
+    const int64_t n_row_blocks =
+        is_small || column_parallel ? 1 : std::max<int64_t>(1, n_rows / target_rows);
     // Balance the remainder across nonempty blocks instead of creating a nearly empty tail task.
     const int64_t block_rows = n_rows / n_row_blocks;
     const int64_t extra_rows = n_rows % n_row_blocks;
     const int64_t rows_per_block = block_rows + (extra_rows != 0);
 
-    // Wide double rows already provide contiguous vector work; DGEMM would first copy them into packed panels.
-    const bool use_gemv = !is_small && !(std::is_same_v<T, double> && N > kMaxColTile) &&
-                          N <= std::numeric_limits<int>::max() && rows_per_block <= std::numeric_limits<int>::max();
-
-    // Only the element-wise loop and AVX M == 1 SGEMM accumulate independently of column grouping.
-    // Other GEMM paths may choose their K blocking from N, so their column tiles must remain fixed.
-    bool col_grouping_invariant = !use_gemv;
-#if (defined(_M_AMD64) || defined(__x86_64__)) && !defined(_M_ARM64EC) && !defined(FORCE_GENERIC_ALGORITHMS)
-    if constexpr (std::is_same_v<T, float>) {
-      col_grouping_invariant = col_grouping_invariant || CPUIDInfo::GetCPUIDInfo().HasAVX();
+    const int64_t dop = concurrency::ThreadPool::DegreeOfParallelism(tp);
+    int64_t col_tile = 0;
+    if (column_parallel) {
+      // Column tiles only change scheduling here. Round them to whole kernel column blocks.
+      const int64_t tiles = std::clamp<int64_t>((dop + n_batch - 1) / n_batch, 1, N / kMinColumnTile);
+      col_tile = ((N + tiles - 1) / tiles + kKernelColumnBlock - 1) / kKernelColumnBlock * kKernelColumnBlock;
+    } else {
+      const int64_t tiles = col_grouping_invariant && n_batch * n_row_blocks >= dop ? 1 : canonical_col_tiles;
+      col_tile = (N + tiles - 1) / tiles;
     }
-#endif
-    const int64_t n_col_tiles =
-        col_grouping_invariant && n_batch * n_row_blocks >= concurrency::ThreadPool::DegreeOfParallelism(tp)
-            ? 1
-            : canonical_col_tiles;
-    const int64_t col_tile = (N + n_col_tiles - 1) / n_col_tiles;
+    const int64_t n_col_tiles = (N + col_tile - 1) / col_tile;
     const int64_t tasks_per_batch = n_row_blocks * n_col_tiles;
 
     // Row block 0 accumulates directly into the output; the others use scratch buffers.
