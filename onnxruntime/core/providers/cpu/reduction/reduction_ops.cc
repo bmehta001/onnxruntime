@@ -578,28 +578,32 @@ void LogSumExpFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_row
         const T* block_m = block_max_data + batch * n_row_blocks * N + c0;
         const T* block_s = block_sum_data + batch * n_row_blocks * N + c0;
         T* o = out + batch * N + c0;
+        alignas(64) T col_max[kLogSumExpChunk];
+        alignas(64) T shift[kLogSumExpChunk];
+        alignas(64) T sum[kLogSumExpChunk];
+        alignas(64) T buf[kLogSumExpChunk];
+        EigenVectorArrayMap<T> m(col_max, width);
+        m = ConstEigenVectorArrayMap<T>(block_m, width);
+        for (int64_t b = 1; b < n_row_blocks; ++b) {
+          m = m.template max<Eigen::PropagateNaN>(ConstEigenVectorArrayMap<T>(block_m + b * N, width));
+        }
+        // Non-finite maxima are the final result, so any finite shift works for those columns.
+        EigenVectorArrayMap<T> s(shift, width);
+        s = m.isFinite().select(m, static_cast<T>(0));
+        // Rescale each block sum from its own maximum to the column maximum, in block order. Blocks whose rows are
+        // all -inf contribute nothing.
+        EigenVectorArrayMap<T> acc(sum, width);
+        acc.setZero();
+        for (int64_t b = 0; b < n_row_blocks; ++b) {
+          ConstEigenVectorArrayMap<T> block_max_b(block_m + b * N, width);
+          EigenVectorArrayMap<T> scale(buf, width);
+          scale = block_max_b - s;
+          ExpInPlace(buf, width);
+          acc += block_max_b.isFinite().select(ConstEigenVectorArrayMap<T>(block_s + b * N, width) * scale,
+                                               static_cast<T>(0));
+        }
         for (int64_t c = 0; c < width; ++c) {
-          T m = block_m[c];
-          for (int64_t b = 1; b < n_row_blocks; ++b) {
-            const T x = block_m[b * N + c];
-            if (std::isnan(x) || x > m) {
-              m = x;
-            }
-          }
-          if (!std::isfinite(m)) {
-            o[c] = m;
-            continue;
-          }
-          // Rescale each block sum from its own maximum to the column maximum, in block order. A single block keeps
-          // its sum unchanged because exp(0) is exactly 1. Blocks whose rows are all -inf contribute nothing.
-          T sum = 0;
-          for (int64_t b = 0; b < n_row_blocks; ++b) {
-            const T block_max_b = block_m[b * N + c];
-            if (std::isfinite(block_max_b)) {
-              sum += block_s[b * N + c] * std::exp(block_max_b - m);
-            }
-          }
-          o[c] = FinishLogSumExp(m, sum);
+          o[c] = std::isfinite(col_max[c]) ? FinishLogSumExp(col_max[c], sum[c]) : col_max[c];
         }
       });
 }
@@ -807,6 +811,7 @@ void TiledRowReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, in
       std::clamp(n_batch * n_rows * N / kTargetTasks, kMinTaskElements, kMaxTaskElements);
   int64_t n_col_tiles = (N + kMaxColTile - 1) / kMaxColTile;
   int64_t col_tile = (N + n_col_tiles - 1) / n_col_tiles;
+  const int64_t full_col_tile = col_tile;
   // Wide inputs split columns instead of rows when that leaves a single row block: column tasks then write the
   // output directly, without a merge pass.
   if (n_rows * col_tile > elements_per_task && n_batch * n_col_tiles < kTargetTasks) {
@@ -819,6 +824,12 @@ void TiledRowReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, in
   }
   const int64_t rows_per_block = std::min(n_rows, std::max<int64_t>(1, elements_per_task / col_tile));
   const int64_t n_row_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
+  // With a single row block every column is one fold over all rows whatever the tile width, so without parallelism
+  // the narrower split tiles would only add short strided reads.
+  if (n_row_blocks == 1 && concurrency::ThreadPool::DegreeOfParallelism(tp) == 1) {
+    col_tile = full_col_tile;
+    n_col_tiles = (N + col_tile - 1) / col_tile;
+  }
   const int64_t tasks_per_batch = n_row_blocks * n_col_tiles;
   const auto n_tasks = onnxruntime::narrow<std::ptrdiff_t>(n_batch * tasks_per_batch);
 
