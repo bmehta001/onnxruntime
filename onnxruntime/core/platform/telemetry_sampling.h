@@ -10,9 +10,14 @@ namespace onnxruntime::telemetry_internal {
 
 // Keep independent rates so high-volume, model-session, and process events can be tuned separately.
 // 1DS popSample is metadata only; ShouldSampleSession performs the actual client-side sampling.
-inline constexpr double kModelSessionSampleRatePercent = 1.0;
-inline constexpr double kHighVolumeEventSampleRatePercent = 1.0;
-inline constexpr double kOtherProcessEventSampleRatePercent = 1.0;
+#ifdef _WIN32
+inline constexpr double kDefaultSampleRatePercent = 1.0;
+#else
+inline constexpr double kDefaultSampleRatePercent = 0.25;
+#endif
+inline constexpr double kModelSessionSampleRatePercent = kDefaultSampleRatePercent;
+inline constexpr double kHighVolumeEventSampleRatePercent = kDefaultSampleRatePercent;
+inline constexpr double kOtherProcessEventSampleRatePercent = kDefaultSampleRatePercent;
 
 static_assert(kModelSessionSampleRatePercent >= 0.0 &&
               kModelSessionSampleRatePercent <= 100.0);
