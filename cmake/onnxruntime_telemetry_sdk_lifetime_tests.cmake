@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
-# Use the already-patched FetchContent source. Destructor observers also support
+# Use the FetchContent SDK source. Destructor observers also support
 # the original SDK for negative controls, without ever accessing a retired object.
 set(telemetry_lifetime_sdk_dir "${CMAKE_CURRENT_BINARY_DIR}/telemetry_lifetime_sdk")
 file(MAKE_DIRECTORY "${telemetry_lifetime_sdk_dir}")
