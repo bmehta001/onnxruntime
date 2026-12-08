@@ -21,6 +21,10 @@ Abstract:
 #include "mlas_q4.h"
 #include "mlas_qnbit.h"
 
+#if defined(MLAS_TARGET_AMD64_IX86)
+#include "core/mlas/lib/qnbitgemm.h"
+#endif
+
 #if defined(MLAS_TARGET_ARM64) && defined(USE_KLEIDIAI)
 #include "core/mlas/lib/mlasi.h"
 #if defined(MLAS_ENABLE_TEST_HOOKS)
@@ -349,6 +353,7 @@ class MlasSQNBitGemmTest : public MlasTestBase {
              BackendKernelSelectorConfig,
              post_processor_ptr);
 
+#if defined(MLAS_TARGET_AMD64_IX86)
     if (CompareStoredBlkSum) {
       ASSERT_TRUE(Symmetric);
       ASSERT_EQ(ComputeType, SQNBIT_CompInt8);
@@ -358,20 +363,45 @@ class MlasSQNBitGemmTest : public MlasTestBase {
       uint8_t* StoredZeroPoint = BufferQuantBZeroPoint.GetBuffer(ZeroPointSize);
       std::fill_n(StoredZeroPoint, ZeroPointSize, uint8_t{0x88});
 
-      // Explicit zero points of 8 force the stored-block-sum path without changing the weights.
-      // Compare the two packed paths independently of the scalar oracle's accumulation order.
+      // Force stored sums when packing, but retain symmetric M1 arithmetic when executing.
+      // Explicit zero points at execution select a different M1 accumulation order.
       const size_t StoredPackSize = MlasQNBitGemmPackQuantBDataSize(
           N, K, BlkBitWidth, BlkLen, true, ComputeType, BackendKernelSelectorConfig);
       void* StoredPack = BufferPackedQuantBData.GetBuffer(StoredPackSize);
       MlasQNBitGemmPackQuantBData(
           N, K, BlkBitWidth, BlkLen, ComputeType, QuantBData, StoredPack,
           QuantBScale, true, StoredZeroPoint, Threadpool, BackendKernelSelectorConfig);
-      const size_t StoredWorkspaceSize = MlasQNBitGemmBatchWorkspaceSize(
-          M, N, K, BatchN, BlkBitWidth, BlkLen, true, ComputeType, BackendKernelSelectorConfig);
-      void* StoredWorkspace = StoredWorkspaceSize == 0 ? nullptr : BufferWorkspace.GetBuffer(StoredWorkspaceSize);
-      CallGemm(M, N, K, BatchN, A, lda, QuantBData, StoredPack, QuantBScale, StoredZeroPoint,
-               Bias, CReference, ldc, StoredWorkspace, ComputeType, Threadpool,
-               BackendKernelSelectorConfig, nullptr);
+      PackedQuantBDataStruct<float, BlkBitWidth> StoredB(StoredPack, N, BlockCountK, BlkLen, false);
+      const auto* Dispatch = GetMlasPlatform().QNBitGemmDispatch;
+      ASSERT_NE(Dispatch->SQ4BitGemmKernel_BlkSum_CompInt8, nullptr);
+      ASSERT_NE(StoredB.QuantBBlkSum, nullptr);
+      const size_t QuantALda = BlockCountK * BlkLen;
+      int8_t* QuantA = BufferQuantAData.GetBuffer(M * QuantALda);
+      float* QuantAScale = BufferQuantAScale.GetBuffer(M * BlockCountK);
+      MatrixGuardBuffer<float> BufferABlockSum;
+      float* ABlockSum = BufferABlockSum.GetBuffer(M * BlockCountK);
+      for (size_t batch = 0; batch < BatchN; ++batch) {
+        for (size_t m = 0; m < M; ++m) {
+          Dispatch->QuantizeARowComputeBlkSum_CompInt8(
+              BlkLen, A + (batch * M + m) * lda, K,
+              reinterpret_cast<std::byte*>(QuantA + m * QuantALda),
+              QuantAScale + m * BlockCountK, ABlockSum + m * BlockCountK);
+        }
+        // Match the public batch API's 128-row/column tile boundaries, including trailing M1.
+        for (size_t m = 0; m < M; m += 128) {
+          for (size_t n = 0; n < N; n += 128) {
+            Dispatch->SQ4BitGemmKernel_BlkSum_CompInt8(
+                BlkLen, reinterpret_cast<const std::byte*>(QuantA + m * QuantALda),
+                QuantAScale + m * BlockCountK,
+                StoredB.PackedQuantBData + n * BlockCountK * (BlkLen / 2),
+                StoredB.PackedQuantBScale + n * BlockCountK, nullptr,
+                CReference + (batch * M + m) * ldc + n,
+                std::min(M - m, size_t{128}), std::min(N - n, size_t{128}), K, BlockCountK,
+                Bias == nullptr ? nullptr : Bias + n, ldc,
+                ABlockSum + m * BlockCountK, StoredB.QuantBBlkSum + n * BlockCountK);
+          }
+        }
+      }
       for (size_t m = 0; m < M * BatchN; ++m) {
         for (size_t n = 0; n < N; ++n) {
           // FMA3 matches bitwise for M > 1; allow four ULPs for other SGEMM dispatches.
@@ -386,6 +416,7 @@ class MlasSQNBitGemmTest : public MlasTestBase {
       }
       return;
     }
+#endif
 
     for (size_t batch = 0; batch < BatchN; ++batch) {
       const float* BatchA = A + batch * M * lda;
