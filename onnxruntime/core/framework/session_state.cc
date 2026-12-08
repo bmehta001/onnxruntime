@@ -521,8 +521,11 @@ Status SessionState::PrepackConstantInitializedTensors(
   // joined below, where they can run single-threaded.
   InlinedVector<std::pair<SessionState*, int>> pending_erasures;
 
+  const bool force_content_key =
+      sess_options_.config_options.GetConfigOrDefault("session.prepack.debug_force_content_key", "0") == "1";
+
   auto process_node = [this, &constant_initializers_use_count, &initializers_to_share_map, &commit_mutex,
-                       &pending_erasures](
+                       &pending_erasures, force_content_key](
                           const Node& node, bool should_cache_prepacked_weights_for_shared_initializers,
                           bool guard_bookkeeping, bool outer_prepack_parallelism_enabled) -> Status {
     auto kernel = GetMutableKernel(node.Index());
@@ -735,16 +738,23 @@ Status SessionState::PrepackConstantInitializedTensors(
                 // Otherwise key by initializer name: hashing every packed byte is a significant part of session
                 // creation for multi-GB models. Computed before taking the bookkeeping lock so it doesn't
                 // serialize parallel PrePack.
+                // BENCHMARK-ONLY: session.prepack.debug_force_content_key=1 restores the pre-change keying so
+                // A/B timing can run inside one binary. Not for upstream.
                 const bool use_content_key = prepacked_for_graph->IsSaveModeOn() ||
-                                             prepacked_for_graph->HasWeightsFromDisk();
+                                             prepacked_for_graph->HasWeightsFromDisk() ||
+                                             force_content_key;
                 std::string prepacked_weights_container_key;
+                // Base hashed while holding the bookkeeping lock; keep that when forcing the old behavior.
+                if (force_content_key && guard_bookkeeping) {
+                  bookkeeping_lock.lock();
+                }
                 if (has_packed_buffers) {
                   prepacked_weights_container_key =
                       use_content_key ? GenerateKeyForPrepackedWeightsMap(node.OpType(), weights_to_be_filled_in)
                                       : GenerateNameKeyForPrepackedWeightsMap(node.OpType(), input_name);
                 }
 
-                if (guard_bookkeeping) {
+                if (guard_bookkeeping && !bookkeeping_lock.owns_lock()) {
                   bookkeeping_lock.lock();
                 }
 
