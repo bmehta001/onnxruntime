@@ -506,14 +506,12 @@ void LogSumExpFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_row
   const int64_t tasks_per_batch = n_row_blocks * n_col_tiles;
   const auto n_tasks = onnxruntime::narrow<std::ptrdiff_t>(n_batch * tasks_per_batch);
 
-  // partials[batch][row_block][N] holds the partial maxima and then the partial sums.
-  std::vector<T> partials(SafeInt<size_t>(n_batch) * n_row_blocks * onnxruntime::narrow<size_t>(N));
-  std::vector<T> col_max(SafeInt<size_t>(n_batch) * onnxruntime::narrow<size_t>(N));
-  // Per-column shift for exp; equal to the maximum where it is finite.
-  std::vector<T> shift(col_max.size());
-  T* partials_data = partials.data();
-  T* col_max_data = col_max.data();
-  T* shift_data = shift.data();
+  // block_max and block_sum are [batch][row_block][N]: each task's column maxima and its sums of exp(x - block max).
+  const size_t partials_size = SafeInt<size_t>(n_batch) * n_row_blocks * onnxruntime::narrow<size_t>(N);
+  std::vector<T> block_max(partials_size);
+  std::vector<T> block_sum(partials_size);
+  T* block_max_data = block_max.data();
+  T* block_sum_data = block_sum.data();
 
   struct Task {
     int64_t batch, row_block, c0, width, r_begin, r_end;
@@ -529,41 +527,25 @@ void LogSumExpFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_row
     return t;
   };
 
+  // Each task finds its block maxima and then sums exp(x - block max) over the same, still cached rows, so all the
+  // exp work is done in one parallel pass.
   concurrency::ThreadPool::TrySimpleParallelFor(tp, n_tasks, [=](std::ptrdiff_t task) {
     const Task t = get_task(task);
-    EigenVectorArrayMap<T> acc(partials_data + (t.batch * n_row_blocks + t.row_block) * N + t.c0, t.width);
-    const T* p = data + (t.batch * n_rows + t.r_begin) * N + t.c0;
-    acc = ConstEigenVectorArrayMap<T>(p, t.width);
+    const int64_t offset = (t.batch * n_row_blocks + t.row_block) * N + t.c0;
+    const T* batch_data = data + t.batch * n_rows * N + t.c0;
+    EigenVectorArrayMap<T> block_m(block_max_data + offset, t.width);
+    block_m = ConstEigenVectorArrayMap<T>(batch_data + t.r_begin * N, t.width);
     for (int64_t r = t.r_begin + 1; r < t.r_end; ++r) {
-      p += N;
-      acc = acc.template max<Eigen::PropagateNaN>(ConstEigenVectorArrayMap<T>(p, t.width));
+      block_m = block_m.template max<Eigen::PropagateNaN>(ConstEigenVectorArrayMap<T>(batch_data + r * N, t.width));
     }
-  });
-
-  concurrency::ThreadPool::TrySimpleParallelFor(
-      tp, onnxruntime::narrow<std::ptrdiff_t>(n_batch * n_col_tiles), [=](std::ptrdiff_t task) {
-        const int64_t batch = task / n_col_tiles;
-        const int64_t c0 = (task % n_col_tiles) * col_tile;
-        const int64_t width = std::min(col_tile, N - c0);
-        EigenVectorArrayMap<T> m(col_max_data + batch * N + c0, width);
-        const T* partial = partials_data + batch * n_row_blocks * N + c0;
-        m = ConstEigenVectorArrayMap<T>(partial, width);
-        for (int64_t b = 1; b < n_row_blocks; ++b) {
-          partial += N;
-          m = m.template max<Eigen::PropagateNaN>(ConstEigenVectorArrayMap<T>(partial, width));
-        }
-        // Non-finite maxima are the final result, so any finite shift works for those columns.
-        EigenVectorArrayMap<T>(shift_data + batch * N + c0, width) = m.isFinite().select(m, static_cast<T>(0));
-      });
-
-  concurrency::ThreadPool::TrySimpleParallelFor(tp, n_tasks, [=](std::ptrdiff_t task) {
-    const Task t = get_task(task);
+    // Non-finite maxima make the final result non-finite, so any finite shift works for those columns.
+    alignas(64) T shift[kLogSumExpChunk];
+    EigenVectorArrayMap<T> m(shift, t.width);
+    m = block_m.isFinite().select(block_m, static_cast<T>(0));
     alignas(64) T buf[kLogSumExpChunk];
-    EigenVectorArrayMap<T> acc(partials_data + (t.batch * n_row_blocks + t.row_block) * N + t.c0, t.width);
-    ConstEigenVectorArrayMap<T> m(shift_data + t.batch * N + t.c0, t.width);
+    EigenVectorArrayMap<T> acc(block_sum_data + offset, t.width);
     acc.setZero();
     const int64_t rows_per_chunk = kLogSumExpChunk / t.width;
-    const T* batch_data = data + t.batch * n_rows * N + t.c0;
     for (int64_t r = t.r_begin; r < t.r_end; r += rows_per_chunk) {
       const int64_t nr = std::min(rows_per_chunk, t.r_end - r);
       // Index each read row rather than stepping past the last one, which can leave the input array.
@@ -576,22 +558,48 @@ void LogSumExpFastReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_row
         acc += ConstEigenVectorArrayMap<T>(buf + i * t.width, t.width);
       }
     }
+    if (n_row_blocks == 1) {
+      T* o = out + t.batch * N + t.c0;
+      for (int64_t c = 0; c < t.width; ++c) {
+        o[c] = FinishLogSumExp(block_m[c], acc[c]);
+      }
+    }
   });
+
+  if (n_row_blocks == 1) {
+    return;
+  }
 
   concurrency::ThreadPool::TrySimpleParallelFor(
       tp, onnxruntime::narrow<std::ptrdiff_t>(n_batch * n_col_tiles), [=](std::ptrdiff_t task) {
         const int64_t batch = task / n_col_tiles;
         const int64_t c0 = (task % n_col_tiles) * col_tile;
         const int64_t width = std::min(col_tile, N - c0);
-        const T* m = col_max_data + batch * N + c0;
-        const T* partial = partials_data + batch * n_row_blocks * N + c0;
+        const T* block_m = block_max_data + batch * n_row_blocks * N + c0;
+        const T* block_s = block_sum_data + batch * n_row_blocks * N + c0;
         T* o = out + batch * N + c0;
         for (int64_t c = 0; c < width; ++c) {
-          T sum = partial[c];
+          T m = block_m[c];
           for (int64_t b = 1; b < n_row_blocks; ++b) {
-            sum += partial[b * N + c];
+            const T x = block_m[b * N + c];
+            if (std::isnan(x) || x > m) {
+              m = x;
+            }
           }
-          o[c] = FinishLogSumExp(m[c], sum);
+          if (!std::isfinite(m)) {
+            o[c] = m;
+            continue;
+          }
+          // Rescale each block sum from its own maximum to the column maximum, in block order. A single block keeps
+          // its sum unchanged because exp(0) is exactly 1. Blocks whose rows are all -inf contribute nothing.
+          T sum = 0;
+          for (int64_t b = 0; b < n_row_blocks; ++b) {
+            const T block_max_b = block_m[b * N + c];
+            if (std::isfinite(block_max_b)) {
+              sum += block_s[b * N + c] * std::exp(block_max_b - m);
+            }
+          }
+          o[c] = FinishLogSumExp(m, sum);
         }
       });
 }
@@ -782,6 +790,8 @@ template <typename T, typename Op>
 void TiledRowReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, int64_t N,
                       concurrency::ThreadPool* tp) {
   constexpr int64_t kMaxColTile = 1024;
+  // Narrower column tiles turn each row into a short strided read, which is slower than streaming whole rows.
+  constexpr int64_t kMinColTile = 2048 / static_cast<int64_t>(sizeof(T));
   constexpr int64_t kMinElementsPerTask = 32768;
   // About kTargetTasks tasks for mid-sized inputs, with the task size clamped to [kMinTaskElements, kMaxTaskElements].
   constexpr int64_t kTargetTasks = 16;
@@ -793,10 +803,20 @@ void TiledRowReduceRK(const T* data, T* out, int64_t n_batch, int64_t n_rows, in
   if (n_batch * n_rows * N <= kMinElementsPerTask) {
     tp = nullptr;
   }
-  const int64_t n_col_tiles = (N + kMaxColTile - 1) / kMaxColTile;
-  const int64_t col_tile = (N + n_col_tiles - 1) / n_col_tiles;
   const int64_t elements_per_task =
       std::clamp(n_batch * n_rows * N / kTargetTasks, kMinTaskElements, kMaxTaskElements);
+  int64_t n_col_tiles = (N + kMaxColTile - 1) / kMaxColTile;
+  int64_t col_tile = (N + n_col_tiles - 1) / n_col_tiles;
+  // Wide inputs split columns instead of rows when that leaves a single row block: column tasks then write the
+  // output directly, without a merge pass.
+  if (n_rows * col_tile > elements_per_task && n_batch * n_col_tiles < kTargetTasks) {
+    const int64_t split = std::min((kTargetTasks + n_batch - 1) / n_batch, N / kMinColTile);
+    const int64_t split_tile = split > n_col_tiles ? (N + split - 1) / split : col_tile;
+    if (n_rows * split_tile <= elements_per_task) {
+      col_tile = split_tile;
+      n_col_tiles = (N + col_tile - 1) / col_tile;
+    }
+  }
   const int64_t rows_per_block = std::min(n_rows, std::max<int64_t>(1, elements_per_task / col_tile));
   const int64_t n_row_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
   const int64_t tasks_per_batch = n_row_blocks * n_col_tiles;
