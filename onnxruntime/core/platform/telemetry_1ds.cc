@@ -436,6 +436,9 @@ void OneDsTelemetry::Initialize() {
   // Skip the teardown upload budget; cancellation and worker draining still run.
   config[CFG_INT_MAX_TEARDOWN_TIME] = 0;
   config[CFG_INT_RAM_QUEUE_SIZE] = 512 * 1024;
+  // The 3 MB default trims the oldest 25% when full and drops everything past 2x, which
+  // long offline periods can reach before the next successful upload.
+  config[CFG_INT_CACHE_FILE_SIZE] = 16 * 1024 * 1024;
 #if defined(ORT_TELEMETRY_USES_STATIC_CURL)
   if (std::string ca_bundle = GetCertificateAuthorityBundlePath(); !ca_bundle.empty()) {
     config[CFG_MAP_HTTP][CFG_STR_HTTP_SSL_CAINFO] = ca_bundle;
@@ -500,9 +503,9 @@ void OneDsTelemetry::Initialize() {
   }
   network_context_suppressed_.store(network_context_suppressed, std::memory_order_release);
 
-  // Use BEST_EFFORT transmit profile to minimize battery and network impact.
-  // Events are batched and uploaded at a lower cadence.
-  pending_log_manager.Get()->SetTransmitProfile(TransmitProfile_BestEffort);
+  // Upload during the run (normal events every ~2-8 s) so short-lived hosts deliver before exit;
+  // teardown stays non-blocking and anything unsent is persisted for the next run.
+  pending_log_manager.Get()->SetTransmitProfile(TransmitProfile_RealTime);
 
   // Device ID.
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IOS)
