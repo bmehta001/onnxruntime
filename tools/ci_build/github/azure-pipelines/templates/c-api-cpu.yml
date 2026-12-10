@@ -107,6 +107,11 @@ stages:
       displayName: "Build Apple xcframework"
 
     - script: |
+        python3 tools/nuget/validate_ios_targets.py \
+          --framework_info_file "$(Build.BinariesDirectory)/ios_framework/xcframework_info.json"
+      displayName: "Check NuGet iOS targets link the xcframework system dependencies"
+
+    - script: |
         set -e -x
 
         # Stage onnxruntime.xcframework as artifact.
